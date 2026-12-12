@@ -13,7 +13,11 @@ button that always fails — the same shape as `kaggle_ready()` next door.
 
 The three things most worth knowing, all learned the hard way in serve/README:
 
-* **The base must match what the adapter trained on.** A LoRA applied to a
+* **The adapter is MERGED, not layered.** Ollama 0.40 removed LoRA support
+  ("LoRA adapters are no longer supported"), so `training/serve/build_gguf.py`
+  merges the adapter into its fp16 base and writes one self-contained Q8_0
+  GGUF. The runtime no longer needs the base pulled.
+* **The base must match what the adapter trained on.** A LoRA merged into a
   different base produces erratic output rather than an error, so the mapping
   below is an explicit table and an unknown base is refused.
 * **The Modelfile must NOT carry a TEMPLATE line.** `chat_template.jinja` is
@@ -98,17 +102,19 @@ BASE_MODELS: dict[str, tuple[str, str]] = {
     ),
 }
 
-#: Where the conversion toolchain lives, relative to the repo root. Both are set
-#: up by hand (serve/README.md): llama.cpp is a clone, and the venv pins
-#: numpy~=1.26.4, which is why it is isolated and must never be backend/.venv.
-CONVERTER_SCRIPT = Path("llama.cpp") / "convert_lora_to_gguf.py"
+#: Where the conversion toolchain lives, relative to the repo root. The script
+#: merges the adapter (peft) and then calls llama.cpp's convert_hf_to_gguf.py.
+#: llama.cpp is a clone and the venv pins numpy~=1.26.4, which is why it is
+#: isolated and must never be backend/.venv (serve/README.md).
+CONVERTER_SCRIPT = Path("training") / "serve" / "build_gguf.py"
+LLAMA_CPP_CONVERTER = Path("llama.cpp") / "convert_hf_to_gguf.py"
 CONVERT_VENV = Path("convert-venv")
 
-#: Conversion is CPU-bound and measured at well under a minute for a 1.5B
-#: adapter, but a 7B one is several times that. Generous, because the cost of
-#: being wrong is a half-finished GGUF.
+#: Merge + conversion is CPU-bound: ~2 min for a 1.5B on a laptop, several
+#: times that for a 7B (plus a one-off base download into the HF cache).
+#: Generous, because the cost of being wrong is a half-finished GGUF.
 _CONVERT_TIMEOUT_SECONDS = 900.0
-#: Blob upload of a ~40 MB file to a local runtime, plus manifest write.
+#: Blob upload of a ~1.6 GB merged GGUF to a local runtime, plus manifest write.
 _RUNTIME_TIMEOUT_SECONDS = 300.0
 
 #: Tasks are held so the event loop does not collect a publish mid-flight; the
@@ -129,7 +135,7 @@ def toolchain_missing() -> str | None:
     Named for what it checks rather than for a verdict: the runtime is a
     separate question, asked over the network in `serving_ready()`.
     """
-    if not (repo_root() / CONVERTER_SCRIPT).exists():
+    if not (repo_root() / LLAMA_CPP_CONVERTER).exists():
         return (
             "The GGUF converter is not available on this server. It comes from "
             "llama.cpp, which is cloned next to the repo: "
@@ -283,8 +289,6 @@ def _run_converter(adapter: Path, hf_base: str, outfile: Path) -> tuple[int, str
             hf_base,
             "--outfile",
             str(outfile),
-            "--outtype",
-            "f16",
         ],
         cwd=str(repo_root()),
         stdout=subprocess.PIPE,
@@ -330,22 +334,41 @@ async def _convert(adapter: Path, hf_base: str, outfile: Path) -> None:
         raise ModelServingError("The converter reported success but wrote no file.")
 
 
-async def _register(runtime: str, model: str, base_tag: str, gguf: Path) -> None:
-    """Upload the GGUF and register it under `model` in the runtime.
+_CHUNK = 8 * 1024 * 1024
+
+
+def _sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as fh:
+        while chunk := fh.read(_CHUNK):
+            digest.update(chunk)
+    return "sha256:" + digest.hexdigest()
+
+
+async def _chunks(path: Path):
+    """Stream the file: a merged GGUF is ~1.6 GB, too big to hold twice."""
+    with path.open("rb") as fh:
+        while chunk := await asyncio.to_thread(fh.read, _CHUNK):
+            yield chunk
+
+
+async def _register(runtime: str, model: str, gguf: Path) -> None:
+    """Upload the merged GGUF and register it under `model` in the runtime.
 
     Over HTTP rather than the `ollama` CLI, so publishing needs nothing on PATH
     — the same interface `purge_served_model` already deletes through. The blob
-    is content-addressed, so re-publishing the same adapter re-uses it.
+    is content-addressed, so re-publishing the same file re-uses it.
 
-    No TEMPLATE is sent: the adapter inherits the base's, which is the whole
-    reason the base tag has to be right. See the module docstring.
+    No `from` and no `adapters`: the GGUF is the whole model. No TEMPLATE
+    either — Ollama takes it from the chat template the GGUF carries, which is
+    the base's; the shim then verifies it against training's.
     """
-    digest = "sha256:" + hashlib.sha256(gguf.read_bytes()).hexdigest()
+    digest = await asyncio.to_thread(_sha256, gguf)
     base = runtime.rstrip("/")
     try:
         async with httpx.AsyncClient(timeout=_RUNTIME_TIMEOUT_SECONDS) as client:
             upload = await client.post(
-                f"{base}/api/blobs/{digest}", content=gguf.read_bytes()
+                f"{base}/api/blobs/{digest}", content=_chunks(gguf)
             )
             upload.raise_for_status()
 
@@ -353,8 +376,7 @@ async def _register(runtime: str, model: str, base_tag: str, gguf: Path) -> None
                 f"{base}/api/create",
                 json={
                     "model": model,
-                    "from": base_tag,
-                    "adapters": {gguf.name: digest},
+                    "files": {gguf.name: digest},
                     "stream": False,
                 },
             )
@@ -368,11 +390,6 @@ async def _register(runtime: str, model: str, base_tag: str, gguf: Path) -> None
         raise ModelServingError(
             f"The model runtime could not be reached: {type(exc).__name__}"
         ) from exc
-
-
-async def _base_present(runtime: str, tag: str) -> bool:
-    """Whether the runtime already holds the base the Modelfile inherits from."""
-    return await fine_tuned_serving.model_exists(runtime, tag) is True
 
 
 async def _point_shim_at(adapter: Path) -> str | None:
@@ -439,23 +456,20 @@ async def _publish(run_id, adapter_dir: str) -> None:
                 "to publish."
             )
 
-        hf_base, base_tag = base_models_for(adapter)
-        if not await _base_present(runtime, base_tag):
-            raise ModelServingError(
-                f"The base model {base_tag} is not in the runtime. The adapter "
-                f"is trained on it and cannot be served without it: run "
-                f"`ollama pull {base_tag}`."
-            )
+        # The runtime tag is no longer needed: the merged GGUF does not inherit
+        # from a pulled base. The table is still consulted, because it is what
+        # refuses an adapter trained on an unknown base.
+        hf_base, _ = base_models_for(adapter)
 
         await _update(
             run_id,
-            serve_detail=f"Converting the adapter for {base_tag}…",
+            serve_detail=f"Merging the adapter into {hf_base} and converting…",
         )
-        gguf = adapter.parent / f"{model}-f16.gguf"
+        gguf = adapter.parent / f"{model}-q8_0.gguf"
         await _convert(adapter, hf_base, gguf)
 
         await _update(run_id, serve_detail=f"Registering {model} with the runtime…")
-        await _register(runtime, model, base_tag, gguf)
+        await _register(runtime, model, gguf)
 
         warning = await _point_shim_at(adapter)
         await _update(

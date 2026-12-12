@@ -4,7 +4,7 @@ import AppNav from "@/components/layout/AppNav";
 import PageHeader from "@/components/layout/PageHeader";
 import ModelComparisonPanel from "@/components/evaluation/ModelComparisonPanel";
 // TODO(evaluation-runs): section temporarily hidden — see TODO.md.
-// import SavedRunsPanel from "@/components/evaluation/SavedRunsPanel";
+import SavedRunsPanel from "@/components/evaluation/SavedRunsPanel";
 import TrainingDataPanel from "@/components/training/TrainingDataPanel";
 import TrainingRunsPanel from "@/components/training/TrainingRunsPanel";
 import WipeTrainingDataPanel from "@/components/training/WipeTrainingDataPanel";
@@ -64,13 +64,13 @@ export default function FineTunePage() {
                             }
                         />
                     </section>
-
-                    {/* TODO(evaluation-runs): temporarily hidden — see TODO.md.
+{/* 
+                    TODO(evaluation-runs): temporarily hidden — see TODO.md.
                         Restore this section and the SavedRunsPanel import above.
 
                         It sat before the quick comparison on purpose: batches over
                         several tickets are what accumulates into a report, while
-                        the check below is ad-hoc and saves nothing.
+                        the check below is ad-hoc and saves nothing. */}
 
                     <section>
                         <h2>Evaluation runs</h2>
@@ -80,7 +80,7 @@ export default function FineTunePage() {
                         </p>
                         <SavedRunsPanel />
                     </section>
-                    */}
+                   
 
                     <section>
                         <h2>Quick comparison</h2>

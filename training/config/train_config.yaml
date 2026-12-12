@@ -60,7 +60,7 @@ model:
 lora:
   r: 16
   alpha: 16
-  dropout: 0.0
+  dropout: 0.05
   bias: "none"
   target_modules:
     - q_proj
