@@ -23,6 +23,7 @@ Run it as a script or paste it into a notebook cell:
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from difflib import SequenceMatcher
@@ -632,12 +633,21 @@ def main() -> int:
     print(f"tokenised: {len(train_ds)} train / {len(eval_ds)} eval")
 
     t = cfg["training"]
+    # warmup_ratio was removed from TrainingArguments in transformers 5 (the
+    # Kaggle image moved to it unannounced and the run died at this call).
+    # warmup_steps exists in every version, so the ratio is resolved here.
+    steps_per_epoch = math.ceil(
+        len(train_ds) / (t["per_device_train_batch_size"] * t["gradient_accumulation_steps"])
+    )
+    total_steps = steps_per_epoch * t["num_train_epochs"]
+    warmup_steps = math.ceil(total_steps * float(t["warmup_ratio"]))
+    print(f"steps: {total_steps} total, {warmup_steps} warmup")
     args = TrainingArguments(
         output_dir="outputs/checkpoints",
         num_train_epochs=t["num_train_epochs"],
         learning_rate=float(t["learning_rate"]),
         lr_scheduler_type=t["lr_scheduler_type"],
-        warmup_ratio=t["warmup_ratio"],
+        warmup_steps=warmup_steps,
         per_device_train_batch_size=t["per_device_train_batch_size"],
         per_device_eval_batch_size=t["per_device_train_batch_size"],
         gradient_accumulation_steps=t["gradient_accumulation_steps"],
