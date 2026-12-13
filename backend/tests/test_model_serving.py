@@ -111,6 +111,41 @@ async def test_readiness_reports_a_missing_converter_first(monkeypatch):
     assert await model_serving_service.serving_ready() == "converter gone"
 
 
+def _fake_toolchain(root: Path, *, windows: bool, peft: bool) -> None:
+    """Lay out llama.cpp + convert-venv under `root`, as a clone + uv venv would."""
+    (root / "llama.cpp").mkdir()
+    (root / "llama.cpp" / "convert_hf_to_gguf.py").write_text("")
+    venv = root / "convert-venv"
+    if windows:
+        (venv / "Scripts").mkdir(parents=True)
+        (venv / "Scripts" / "python.exe").write_text("")
+        site = venv / "Lib" / "site-packages"
+    else:
+        (venv / "bin").mkdir(parents=True)
+        (venv / "bin" / "python").write_text("")
+        site = venv / "lib" / "python3.12" / "site-packages"
+    site.mkdir(parents=True)
+    if peft:
+        (site / "peft").mkdir()
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_a_venv_without_peft_is_not_ready(monkeypatch, tmp_path, windows):
+    """The merge needs peft. A venv built from the pre-merge install command
+    lacks it, and the button must say so rather than fail a minute in."""
+    _fake_toolchain(tmp_path, windows=windows, peft=False)
+    monkeypatch.setattr(model_serving_service, "repo_root", lambda: tmp_path)
+    reason = model_serving_service.toolchain_missing()
+    assert reason is not None and "peft" in reason
+
+
+@pytest.mark.parametrize("windows", [True, False])
+def test_a_complete_toolchain_is_ready(monkeypatch, tmp_path, windows):
+    _fake_toolchain(tmp_path, windows=windows, peft=True)
+    monkeypatch.setattr(model_serving_service, "repo_root", lambda: tmp_path)
+    assert model_serving_service.toolchain_missing() is None
+
+
 async def test_readiness_reports_a_shim_that_is_down(monkeypatch, toolchain):
     async def no_shim():
         return None

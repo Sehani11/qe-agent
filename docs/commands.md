@@ -168,38 +168,44 @@ uv run --project backend python training/build_dataset.py --features-dir trainin
 
 ## 6. Registering a new adapter in Ollama
 
-After fetching a new adapter, convert and register it:
+After fetching a new adapter, merge, convert and register it (or press **Serve this
+run** on the Fine tune page, which does the same). Ollama 0.40+ rejects LoRA `ADAPTER`
+lines, so the adapter is merged into its fp16 base and served as one GGUF:
 
-```bash
-cd /e/Projects/Python/qe-agent-v2
+```powershell
+cd d:\Projects\Python\qe-agent-v2
 
-convert-venv/Scripts/python.exe llama.cpp/convert_lora_to_gguf.py \
-   training/outputs/run-3-qwen1.5b \
-   --base-model-id "Qwen/Qwen2.5-1.5B-Instruct" \
-   --outfile training/outputs/bdd-lora-1.5b-f16.gguf --outtype f16
+convert-venv/Scripts/python.exe training/serve/build_gguf.py `
+   training/outputs/run-6 --base-model-id Qwen/Qwen2.5-1.5B-Instruct `
+   --outfile training/outputs/run-6/bdd-lora-v2-q8_0.gguf
 
-ollama create bdd-lora-1.5b -f training/outputs/Modelfile-1.5b
+Set-Content -Encoding ascii training/outputs/run-6/Modelfile "FROM ./bdd-lora-v2-q8_0.gguf"
+cd training/outputs/run-6; ollama create bdd-lora-v2 -f Modelfile; cd ../../..
 ollama list
 ```
 
-`Modelfile-1.5b` sets `num_ctx 2048` to match the training sequence length. Do **not** add a
-`TEMPLATE` line — `chat_template.jinja` is Jinja and Ollama expects Go templates; the base
-model already carries the correct one.
+Then set `FINE_TUNED_OLLAMA_MODEL=bdd-lora-v2` and `FINE_TUNED_ADAPTER_DIR` to the run folder
+in `backend/.env`, and restart the shim. Do **not** add a `TEMPLATE` line — `chat_template.jinja`
+is Jinja and Ollama expects Go templates; the GGUF already carries the correct one.
+
+On another machine, copy `*-q8_0.gguf`, `Modelfile` and `chat_template.jinja` and run only
+the `ollama create` line — no `llama.cpp` or `convert-venv` needed there.
 
 If `convert-venv` or `llama.cpp` are missing:
 
-```bash
+```powershell
 git clone --depth 1 https://github.com/ggml-org/llama.cpp
 uv venv convert-venv --python 3.12
-uv pip install --python convert-venv/Scripts/python.exe \
-   --index-strategy unsafe-best-match \
-   --extra-index-url https://download.pytorch.org/whl/cpu \
-   "torch==2.11.0" "transformers==4.57.6" "numpy~=1.26.4" \
-   "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0"
+uv pip install --python convert-venv/Scripts/python.exe `
+   --index-strategy unsafe-best-match `
+   --extra-index-url https://download.pytorch.org/whl/cpu `
+   "torch==2.11.0" "transformers==4.57.6" "numpy~=1.26.4" `
+   "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0" `
+   peft accelerate
 ```
 
 `--index-strategy unsafe-best-match` is required, or uv resolves nothing and the converter
-fails with `ModuleNotFoundError: transformers`.
+fails with `ModuleNotFoundError: transformers`. `peft` is required for the merge.
 
 ---
 

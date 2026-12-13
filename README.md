@@ -78,42 +78,67 @@ to run the app** — it is only for the fine-tuned model. Nothing here is in git
 either (`training/outputs/`, `llama.cpp/` and `convert-venv/` are all ignored),
 so a new machine starts from scratch.
 
-**1. Install Ollama and pull the base model.**
+> **Ollama 0.40+ no longer accepts LoRA adapters** — an `ADAPTER` line fails
+> with `Error: LoRA adapters are no longer supported`. So the adapter is
+> **merged** into its full-precision base and served as one self-contained
+> GGUF (`*-q8_0.gguf`, ~1.6 GB for the 1.5B). No base model has to be pulled
+> into Ollama. Older instructions that say `ollama pull` + `ADAPTER` are stale.
 
-Download from [ollama.com](https://ollama.com/download), then:
+**1. Install Ollama** from [ollama.com](https://ollama.com/download).
 
-```powershell
-ollama pull qwen2.5:1.5b-instruct
-ollama list                         # confirm it is there
-```
+**2. Get an adapter onto the machine.** Any one of:
 
-It must be the **same base the adapter was trained on** — a LoRA applied to a
-different base produces erratic output rather than an error. The adapter names
-its base in `adapter_config.json`, and the mapping from that name to the tag to
-pull is the `BASE_MODELS` table in
-[`model_serving_service.py`](backend/app/services/model_serving_service.py).
-Current runs train on `unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit`, whose tag is the
-one above.
+- **Train one** — Fine tune → Train now (runs on Kaggle's GPU) downloads it to
+  `training/outputs/run-<id>/`.
+- **Download a notebook's output from Kaggle** — use `kernels output`, not
+  `kernels pull` (that fetches the code). Credentials are `KAGGLE_USERNAME` /
+  `KAGGLE_KEY` from `.env`:
 
-**2. Get an adapter onto the machine.** Either train one (Fine tune → Train now,
-which runs on Kaggle's GPU) or copy a `training/outputs/run-*` folder across.
+  ```powershell
+  cd backend; uv pip install kaggle six; cd ..
+  uv run --project backend kaggle kernels output <user>/bdd-fine-tune -p training/outputs/kaggle-download
+  ```
 
-**3. Register it with Ollama.** Two ways:
+  The adapter is the folder holding `adapter_config.json` (usually
+  `outputs/bdd-lora/`); move it to `training/outputs/run-<name>/`.
+- **Copy a `training/outputs/run-*` folder** from another machine.
+
+**3. Register it with Ollama.** Three ways:
 
 - **From the app (easiest).** Start the shim below, then press **Serve this
-  run** on a completed run. It converts the adapter, registers it, and repoints
-  the shim — no commands. It needs the conversion toolchain on this machine
-  (`llama.cpp` + an isolated `convert-venv`) — see
+  run** on a completed run. It merges and converts the adapter, registers it
+  under the shim's model name, and repoints the shim — no commands. It needs
+  the conversion toolchain on this machine — see
   [the next section](#the-conversion-toolchain-needed-for-serve-this-run).
   Without it the button is hidden and the panel says why.
-- **By hand.** Convert the adapter to GGUF and `ollama create` — the full
-  sequence, and the reasons each step is the way it is, are in
-  [training/serve/README.md](training/serve/README.md).
+- **By hand** (for an adapter with no run row, e.g. one downloaded from Kaggle):
+
+  ```powershell
+  # Merge into the fp16 base + convert to q8_0 GGUF (~2 min; ~3 GB base download once)
+  convert-venv/Scripts/python.exe training/serve/build_gguf.py `
+    training/outputs/run-6 --base-model-id Qwen/Qwen2.5-1.5B-Instruct `
+    --outfile training/outputs/run-6/bdd-lora-v2-q8_0.gguf
+
+  # One-line Modelfile beside the GGUF, then register
+  Set-Content -Encoding ascii training/outputs/run-6/Modelfile "FROM ./bdd-lora-v2-q8_0.gguf"
+  cd training/outputs/run-6; ollama create bdd-lora-v2 -f Modelfile; cd ../../..
+  ```
+
+  `--base-model-id` must be the **fp16** model behind the adapter's
+  `base_model_name_or_path` (in `adapter_config.json`), per the `BASE_MODELS`
+  table in [`model_serving_service.py`](backend/app/services/model_serving_service.py):
+  `unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit` → `Qwen/Qwen2.5-1.5B-Instruct`. A
+  wrong base produces erratic output rather than an error. Merging into the
+  fp16 base (not the bnb-4bit one) also avoids silent quality loss.
+- **On a second machine, skip conversion entirely.** Copy the finished
+  `*-q8_0.gguf`, `Modelfile` and `chat_template.jinja` into a
+  `training/outputs/run-*` folder and run `ollama create` as above. That machine
+  needs neither `llama.cpp` nor `convert-venv`.
 
 > ⚠️ The Modelfile must **not** carry a `TEMPLATE` line. `chat_template.jinja`
 > is Jinja and Ollama Modelfiles take Go templates; pasting one in breaks the
-> prompt format. The base's own ChatML template is inherited instead — which is
-> why step 1's base has to be right.
+> prompt format. Ollama takes the ChatML template embedded in the GGUF, and the
+> shim's `/health` verifies it against training's byte for byte.
 
 The database is shared between machines, so a run row can say "Serving
 bdd-lora-1.5b" while this machine's Ollama has never heard of it. The app checks
@@ -128,7 +153,7 @@ machine"*, this is what is missing. Two directories, both at the **repository
 root** and both gitignored, so every machine sets them up once:
 
 ```powershell
-cd e:\Projects\Python\qe-agent-v2         # the repo root, NOT beside it
+cd d:\Projects\Python\qe-agent-v2         # the repo root, NOT beside it
 
 git clone --depth 1 https://github.com/ggml-org/llama.cpp
 
@@ -137,7 +162,8 @@ uv pip install --python convert-venv/Scripts/python.exe `
   --index-strategy unsafe-best-match `
   --extra-index-url https://download.pytorch.org/whl/cpu `
   "torch==2.11.0" "transformers==4.57.6" "numpy~=1.26.4" `
-  "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0"
+  "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0" `
+  peft accelerate
 
 # torch needs a current Visual C++ runtime (admin; restart the terminal after)
 winget install --id Microsoft.VCRedist.2015+.x64 -e
@@ -148,11 +174,15 @@ convert-venv/Scripts/python.exe -c "import torch; print(torch.__version__)"
 
 Reload the Fine tune page and **Serve this run** appears on completed runs.
 
-Five things that are easy to get wrong:
+Six things that are easy to get wrong:
 
 - **Both go at the repo root**, inside the working tree — the backend looks for
-  `<repo>/llama.cpp/convert_lora_to_gguf.py` and `<repo>/convert-venv`. Cloned
+  `<repo>/llama.cpp/convert_hf_to_gguf.py` and `<repo>/convert-venv`. Cloned
   as a sibling, they are not found.
+- **`peft` is required** — [`build_gguf.py`](training/serve/build_gguf.py)
+  merges with it before converting. A venv built from an older copy of the
+  command above lacks it; the panel then says so. Fix it in place with
+  `uv pip install --python convert-venv/Scripts/python.exe peft accelerate`.
 - **`--index-strategy unsafe-best-match` is required.** Without it uv refuses
   `transformers==4.57.6`, because llama.cpp's requirements list a PyTorch index
   first and uv will not cross indexes by default. The install then resolves to

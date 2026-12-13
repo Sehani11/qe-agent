@@ -1,332 +1,241 @@
-# Fine-tuning: what the app does, and what you still do by hand
+# Fine-Tune: How It Works
 
-Porting this pipeline to another app? Most of it is already driven from
-`/fine-tune` in the UI. This page is the **complement**: the steps that page
-cannot do for you, in the order you hit them.
+> **In one line:** you upload example Gherkin, the app trains a small model on it
+> on a free Kaggle GPU, loads the result into Ollama on your machine, and BDD
+> generation can then use that model instead of the general LLM (OpenAI or Anthropic).
 
-Everything here is operator work — account setup, licence decisions, a model
-format conversion, and a process to run. None of it can be moved into the panel,
-and each item says why.
+**What gets trained:** a small open model (`Qwen2.5-1.5B-Instruct`, 4-bit) learns one
+task: **acceptance criteria in, BDD scenarios (JSON) out**. It is the same task
+the general LLM already does in the app, but here the model learns from your team's
+own examples.
 
----
-
-## What `/fine-tune` already does
-
-So the manual list below is defined by contrast, not repeated:
-
-| Panel | Does |
-|---|---|
-| **Training data** | Upload `.csv` / `.feature` / `.jsonl` corpora, listed and deletable. Enforces the same quality filters the dataset builder uses, so nothing is accepted that the builder would later discard. A `.csv` is the spreadsheet authoring route — one row per scenario, converted to pairs on upload (see [csv-training-ingest-spec.md](csv-training-ingest-spec.md)) |
-| **Training** | **Train now** builds the pairs, pushes dataset + kernel to Kaggle, polls the GPU kernel, downloads the adapter to `training/outputs/run-<id>/`, streams the log into the run row. **Download model** serves it as a zip |
-| **Evaluation runs** / **Quick comparison** | Scores the fine-tune against the general LLM on a holdout, saves the results |
-| **Start over** | Deletes every dataset, run, adapter and evaluation row, the Kaggle dataset and kernels, and the model loaded in the serving runtime |
-
-Notably automated, in case an older doc tells you otherwise: the Kaggle run no
-longer needs a browser. `kaggle_run.py` sets `machine_shape` on the push, so the
-T4 is requested by API — the instructions saying you must pick the accelerator
-in the UI and hit *Save & Run All* are stale.
+**Where:** UI page `/fine-tune` → [frontend/src/app/fine-tune/page.tsx](frontend/src/app/fine-tune/page.tsx).
+The page's sections run top to bottom in the same order as the process: **Data → Train → Evaluate → Start over**.
 
 ---
 
-## 1. Deployment shape — `training/` must be on the server
+## The flow at a glance
 
-**Why manual:** the backend Docker image deliberately does not ship `training/`.
-`backend/Dockerfile` ends with `COPY . .`, so anything under `backend/` lands in
-the runtime image; training pulls in torch, transformers and peft, which would
-add gigabytes to a service that only ever performs inference. The directory sits
-at the repo root to stay out of that build context.
+![Fine-tune overview](docs/diagrams/finetune/overview.png)
 
-So the fine-tune page works **from a checkout, not from the container**. In your
-new app:
+---
 
-- Run the backend from a full checkout, or mount the repo into the container.
-- If the repo is not at its usual place relative to the backend package, set
-  `TRAINING_REPO_ROOT=/absolute/path/to/repo`.
+## ① Upload training data
 
-`GET /api/v1/training/readiness` reports this as a blocker before offering the
-button, so a misconfiguration shows up as an explanation rather than a failed
-run.
+The user drops files into the **Training data** panel. Each file is validated on its own,
+so one bad file doesn't fail the batch.
 
-## 2. Kaggle account setup
-
-**Why manual:** it is an account on someone else's service, and one requirement
-is a phone number.
-
-1. **Phone-verify the account.** kaggle.com → Settings → Phone Verification.
-   Not optional: an unverified account accepts `enable_internet: true`, stores
-   it, and ignores it. The kernel then dies at `pip install` with `Temporary
-   failure in name resolution`, which reads like a Kaggle outage rather than an
-   account setting. It also refuses to enable a GPU.
-2. **Check GPU quota** — ~30 h/week free; a run of this size uses well under an
-   hour.
-3. **Create an API token:** Settings → API → *Create New Token*, which downloads
-   `kaggle.json`.
-4. **Put both halves in the repo-root `.env`:**
-
-   ```bash
-   KAGGLE_USERNAME=your-kaggle-username
-   KAGGLE_KEY=0123456789abcdef0123456789abcdef   # exactly 32 lowercase hex chars
-   ```
-
-   Both are required — Kaggle authenticates on username + key, and a key alone
-   cannot identify an account. If your key has a prefix or a different length it
-   belongs to some other service; `kaggle_run.py` warns about the shape up front
-   rather than letting you find out as a 401 three steps later.
-5. **Install the client** without touching the backend's dependency set:
-
-   ```bash
-   uv pip install --project backend kaggle
-   ```
-
-   `uv pip install` writes into the venv but not into `backend/pyproject.toml`,
-   which matters for the same image-size reason as step 1.
-
-Readiness reports missing or malformed credentials too, and they are checked
-**before** the dataset build — that build costs one LLM call per document, and
-discovering a bad key afterwards is a bill for nothing.
-
-## 3. Rename the Kaggle artifacts for your app
-
-**Why manual:** they are constants, and two apps pushing the same slugs into one
-account would overwrite each other's dataset between a push and its GPU start —
-training one app's model on the other's corpus.
-
-In [`training/kaggle_run.py`](../training/kaggle_run.py):
-
-```python
-DATASET_SLUG = "bdd-training-data-6-5"
-KERNEL_TITLE = "BDD fine-tune"
-KERNEL_SLUG  = "bdd-fine-tune"
-```
-
-⚠️ **The title must slugify to the slug.** Kaggle derives a kernel's slug from
-its **title**, not from the id you send, and silently creates a differently-named
-kernel when they disagree — after which every later call 403s with a message
-about *permissions* that says nothing about naming. Lowercase the title, turn
-spaces into dashes, drop punctuation, and check the two agree.
-
-`_push_to_kaggle` in `backend/app/services/training_run_service.py` repeats the
-kernel slug (the backend cannot import the script — `training/` is outside the
-image) and has to be changed with it.
-
-## 4. Source a corpus — if you are not using uploads
-
-**Why manual:** licensing is a human decision, so harvesting is deliberately not
-automated.
-
-If your users supply `.csv` / `.feature` / `.jsonl` files through the Training
-data panel, skip this. To build from public repositories instead, clone permissively
-licensed Cucumber / SpecFlow / Behat projects into a directory and point the
-builder at it:
-
-```bash
-# Free: see what survives the quality filters before spending anything
-uv run --project backend python training/build_dataset.py \
-    --features-dir training/corpus --dry-run
-```
-
-Record what you cloned and under which licence — `training/CORPUS.md` is the
-pattern, with sources, licences and commit SHAs.
-
-One thing to know about the data, whatever its source: `build_dataset.py` works
-**backwards**. The app does not persist the acceptance criteria that drove a
-generation, so the builder takes existing Gherkin and asks an LLM to reconstruct
-the AC that would have produced it. The side the model learns to *emit* is
-genuine human-authored Gherkin; only the input side is synthetic. It is a
-bootstrap. Real captured `AC → Gherkin` pairs — especially human *edits* of
-generated output — are the one signal no teacher model can invent, and the
-highest-value thing you can add in a new app.
-
-## 5. Choose a base model
-
-**Why manual:** it is a hardware and quality trade-off with a licensing trap, in
-[`training/config/train_config.yaml`](../training/config/train_config.yaml).
-
-```yaml
-model:
-  base_model: "unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit"
-```
-
-⚠️ **Pick an ungated model.** A Kaggle kernel runs unattended with no Hugging
-Face token, so a gated base — any Llama derivative — fails there with a 401 that
-looks like a network problem. Qwen2.5 is the default specifically because it is
-not gated. To use a gated one you must accept its licence *and* supply
-`HF_TOKEN` to the kernel.
-
-Size drives whether you can serve it at all: a 7B at q4 needs ~5 GB and runs on
-CPU on a small GPU (~45 s/request against a 12 s budget); a 1.5B at q4 is ~1.1 GB
-and fits in VRAM. Expect quality to drop with size — and note that a smaller
-model cannot fix a data problem.
-
-## 6. Convert the adapter to GGUF and register it with Ollama
-
-**The biggest manual step, and the one people are surprised by.** The run
-produces a **PEFT adapter**, not something a serving runtime can load:
-
-```
-training/outputs/run-<id>/
-  adapter_model.safetensors
-  adapter_config.json
-  chat_template.jinja          <- the template training used
-  tokenizer.json / tokenizer_config.json
-```
-
-**Why manual:** the GGUF export was Unsloth-specific and left when Unsloth was
-removed mid-story after it broke on Kaggle. The conversion needs `llama.cpp` and
-an isolated Python environment — its requirements pin `numpy~=1.26.4`, which
-conflicts with a modern numpy, so these must **never** be installed into
-`backend/`.
-
-```bash
-# 1. Pull the SAME base the adapter trained on.
-ollama pull qwen2.5:1.5b-instruct
-
-# 2. llama.cpp plus an isolated venv for the converter.
-git clone --depth 1 https://github.com/ggml-org/llama.cpp
-uv venv convert-venv --python 3.12
-uv pip install --python convert-venv/Scripts/python.exe \
-   --index-strategy unsafe-best-match \
-   --extra-index-url https://download.pytorch.org/whl/cpu \
-   "torch==2.11.0" "transformers==4.57.6" "numpy~=1.26.4" \
-   "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0"
-
-# 3. Convert the adapter alone — no base weights downloaded, ~30 s.
-#    lora_path is POSITIONAL; --base-model-id fetches config + tokenizer only.
-convert-venv/Scripts/python.exe llama.cpp/convert_lora_to_gguf.py \
-   training/outputs/run-<id> \
-   --base-model-id "Qwen/Qwen2.5-1.5B-Instruct" \
-   --outfile training/outputs/bdd-lora-1.5b-f16.gguf --outtype f16
-
-# 4. Register it. training/outputs/Modelfile-1.5b is two lines:
-#      FROM qwen2.5:1.5b-instruct
-#      ADAPTER ./bdd-lora-1.5b-f16.gguf
-ollama create bdd-lora-1.5b -f training/outputs/Modelfile-1.5b
-```
-
-⚠️ **`--index-strategy unsafe-best-match` is required.** Without it uv refuses
-`transformers==4.57.6`, because llama.cpp's requirements list a PyTorch index
-first and uv will not cross indexes by default. The install silently resolves to
-nothing, and the converter then fails with `ModuleNotFoundError: transformers`.
-
-⚠️ **Do NOT add a `TEMPLATE` line to the Modelfile.** `chat_template.jinja` is
-**Jinja**; Ollama Modelfiles take **Go** templates. Pasting the Jinja in breaks
-the prompt format — the exact failure it was meant to prevent. The stock base
-already carries the equivalent template, and the shim verifies it for you.
-
-⚠️ **Ollama's native safetensors `ADAPTER` does not work for Qwen.** Its import
-guide supports Llama, Mistral and Gemma adapters only, and warns against QLoRA
-adapters, which this is. Two minutes to try, but expect
-`Error: no Modelfile or safetensors files found`.
-
-**Known exposure — read before trusting any quality comparison.** The adapter
-trains on a bitsandbytes **NF4** base and is served on Ollama's **q4_K_M** — the
-same weights under different quantization schemes. The template check cannot
-detect this: it compares *prompt formats*, not weights, and will happily report
-`match` on a model degraded by quantization drift. If a result has to be
-defensible, run the same holdout prompts against the adapter in `transformers`
-as trained and compare; a large gap indicts serving rather than the fine-tune.
-
-## 7. Run the serving shim
-
-**Why manual:** it is a separate process, outside the backend, that someone
-starts and stops.
-
-```bash
-uv run --project backend python -m uvicorn app:app --app-dir training/serve --port 9000
-```
-
-Then check the template verdict, which is logged at startup and served on
-`/health`:
-
-```bash
-curl -s localhost:9000/health | jq .chat_template
-{"verified": true, "status": "match", "detail": "Serving uses the training template."}
-```
-
-| `status` | Means |
-|---|---|
-| `match` | Serving reproduces the training template. The only passing state |
-| `mismatch` | Different templates. Quality degrades silently — rebuild the Ollama model |
-| `unknown` | One side could not be read (Ollama down, or no adapter present). **Not** a pass |
-
-Its own environment:
-
-| Variable | Default | Purpose |
+| Format | What it is | What happens |
 |---|---|---|
-| `FINE_TUNED_OLLAMA_MODEL` | `bdd-lora` | The name you used in `ollama create` |
-| `OLLAMA_BASE_URL` | `http://localhost:11434` | Ollama host |
-| `FINE_TUNED_ADAPTER_DIR` | `training/outputs/outputs/bdd-lora` | Where `chat_template.jinja` lives — point this at your run directory |
-| `SHIM_TIMEOUT_SECONDS` | `10` | Total budget; must stay under the backend's 12 s |
+| `.csv` | Spreadsheet authoring: one row per scenario | Converted to `.jsonl` pairs **on upload** |
+| `.jsonl` | Ready-made `(AC → scenarios)` chat pairs | Stored as-is |
+| `.feature` | Plain Gherkin, with **no** acceptance criteria | Parsed + quality-checked. The AC is invented later (see ②) |
 
-## 8. Point the backend at it
+Quality filters reject: missing Given/When/Then, TODO/FIXME text, steps shorter than 8 or longer than 400 characters,
+more than 20 scenarios, and files over 20k characters. **The dataset builder applies the same rules**, so anything
+the upload accepts will also be used in training.
 
-**Why manual:** deployment configuration.
+**Code that runs:**
 
-```bash
-BDD_MODEL_PROVIDER=fine_tuned
-FINE_TUNED_MODEL_ENDPOINT=http://localhost:9000/
-```
+| Step | File |
+|---|---|
+| Upload UI | [TrainingDataPanel.tsx](frontend/src/components/training/TrainingDataPanel.tsx) → hook `useUploadTrainingDatasets` in [useTrainingData.ts](frontend/src/lib/hooks/useTrainingData.ts#L45) |
+| `POST /api/v1/training/datasets` | [training.py:68](backend/app/api/v1/training.py#L68) `upload_datasets` (size limit of 10 MB) |
+| Validate + convert | [training_data_service.py:1282](backend/app/services/training_data_service.py#L1282) `validate_upload` |
+| Store + DB row | [training_data_service.py:1336](backend/app/services/training_data_service.py#L1336) `store_dataset` → Supabase Storage + `training_datasets` table |
 
-Optional: `FINE_TUNED_MODEL_API_KEY` if you put the shim behind one, and
-`FINE_TUNED_ALLOW_FALLBACK=false` when it matters that `fine_tuned` *means*
-fine-tuned — a demo or a screenshot must not be silently served by the general
-LLM under the fine-tuned label.
-
-The **Use fine-tuned model** toggle in the app is gated on all of this actually
-working: the backend asks the shim what it serves, then asks the runtime whether
-that model is really loaded. If the toggle is disabled, its subtitle says which
-of the two is missing.
+**Saved to DB:** one `training_datasets` row per accepted file (filename, type, number of pairs or scenarios, storage path).
+The file itself goes to **Supabase Storage**; a `.csv` is stored there already converted to `.jsonl`.
 
 ---
 
-## Verifying it end to end
+## ② Train
 
-Three checks, in the order they fail:
+The user clicks **Train now**. The API creates a `training_runs` row, starts a
+**background task**, and returns `202` straight away. The browser then polls the row every 5 s.
 
-1. `curl -s localhost:9000/health | jq .chat_template` → `"status": "match"`.
-2. `GET /api/v1/bdd/fine-tuned-status` → `{"available": true, "model": "..."}`.
-   The toggle reads this; if it is `false`, the `detail` says why.
-3. Generate something and read the **backend** log:
+The background task runs 4 stages. Each stage calls a script in `training/` **as a subprocess**.
+The backend never imports those scripts, because `training/` holds heavy ML dependencies that are kept out of the backend Docker image.
 
-   ```
-   bdd_model.generation session_id=… configured=fine_tuned effective=fine_tuned reason=none
-   ```
+![Training run status](docs/diagrams/finetune/run-status.png)
 
-## Two things that will waste your afternoon
+### 2a. Build the dataset (`building`)
 
-**A failure here looks like success in the UI.** When the shim is down, slow, or
-returns something unparseable, the provider catches it, falls back to the general
-LLM, and returns a perfectly good answer. The only signal is that attribution
-line. If `effective` is not `fine_tuned`, your fine-tune is not being used —
-check the log, not the output.
+Runs `build_dataset.py --from-uploads --uploads-user <id>`. It turns every uploaded file into a
+**training pair** in chat format:
 
-**The budget is 12 seconds, not 30.** `FINE_TUNED_MODEL_TIMEOUT_SECONDS` bounds
-the *whole* exchange, because the general-LLM fallback still has to run
-afterwards inside the 30 s NFR. Do not raise it to make a slow model "fit": that
-converts a fast, invisible degradation into a slow one that breaches the NFR. A
-7–8B model on CPU will not make that budget — serve it on a GPU, or accept that
-every request silently falls back.
+```
+system:    BDD_SYSTEM_PROMPT        (the same prompt the app uses at runtime)
+user:      acceptance criteria text
+assistant: {"scenarios":[{feature, scenario, given, when, then, source_ac_clause}, ...]}
+```
 
-## What the app leaves in other people's systems
+- **`.jsonl` / `.csv`** are already complete pairs, so no LLM call is needed.
+- **`.feature`** has no AC, so the builder works **backwards**. It asks the general LLM
+  *"what acceptance criteria would have produced these scenarios?"* ("back-generation").
+  The Gherkin the model learns to write is real; only the AC input is synthetic.
+- The **train/holdout split is by file**, not by row. Scenarios from one file are near-duplicates, and splitting by row would leak them across the boundary.
+  ⚠️ This is why **at least 2 uploaded files** are needed: one file always goes to the holdout set.
+- Output: `training/data/train.jsonl` + `training/data/holdout.jsonl`
 
-Worth knowing when you tear a deployment down. **Start over** now removes all of
-it, but if you clear things by hand, these are the copies that outlive the
-database rows:
+### 2b. Push to Kaggle (`training`)
 
-| Where | What |
+Runs `kaggle_run.py --push`. It uploads the dataset and the training notebook to the user's Kaggle
+account and requests a T4 GPU through the API.
+
+### 2c. Train on the GPU (runs on Kaggle, not in the app)
+
+`finetune_bdd.py` (packaged as `finetune_bdd.ipynb`) runs on Kaggle:
+
+1. Loads `Qwen2.5-1.5B-Instruct` in **4-bit** (bitsandbytes NF4)
+2. Attaches a **LoRA adapter**: small trainable matrices (r=16) on the attention/MLP layers. The base model stays frozen.
+3. Trains for 3 epochs with `transformers.Trainer`
+4. **Saves the adapter first**, then scores the holdout: coverage of the AC clauses, duplicate rate, and whether the output parses as valid app JSON
+
+All hyperparameters are in [train_config.yaml](training/config/train_config.yaml).
+
+### 2d. Poll and fetch (`fetching` → `completed`)
+
+The backend runs `kaggle_run.py --status` every 60 s (2 h timeout). When the kernel finishes, it runs `--fetch`,
+finds the folder containing `adapter_config.json`, and copies it to `training/outputs/run-<id>/`.
+A **Download model** button then serves that folder as a zip.
+
+If the kernel fails, `--fetch` still runs. It matches the log against known failures (no internet, gated model, and so on) and saves a readable reason to the run row.
+
+**Code that runs:**
+
+| Step | File |
 |---|---|
-| Kaggle | The private dataset and every kernel pushed, including `--fresh` timestamped ones |
-| `training/outputs/` | Adapters, converted `.gguf` files, Modelfiles, kernel logs |
-| `training/.kaggle-staging/` | A copy of the uploaded dataset and the downloaded output |
-| Ollama's blob store | `ollama create` **copies** the GGUF into `~/.ollama/models`. Deleting the source file leaves the model serving happily — `ollama rm <name>` is what removes it |
+| Train UI + polling | [TrainingRunsPanel.tsx](frontend/src/components/training/TrainingRunsPanel.tsx), `useTrainingRuns` / `useStartTrainingRun` in [useTrainingData.ts](frontend/src/lib/hooks/useTrainingData.ts#L194) |
+| Pre-check (button enabled?) | [training.py:228](backend/app/api/v1/training.py#L228) `GET /training/readiness` |
+| `POST /api/v1/training/runs` | [training.py:286](backend/app/api/v1/training.py#L286) → [training_run_service.py:660](backend/app/services/training_run_service.py#L660) `start_run` |
+| **Orchestrator** (all 4 stages) | [training_run_service.py:569](backend/app/services/training_run_service.py#L569) `_execute` |
+| 2a Build | [training_run_service.py:386](backend/app/services/training_run_service.py#L386) `_build_dataset` → [training/build_dataset.py](training/build_dataset.py) (`backgenerate` L584, `split_by_origin` L696) |
+| 2b Push | [training_run_service.py:430](backend/app/services/training_run_service.py#L430) `_push_to_kaggle` → [training/kaggle_run.py](training/kaggle_run.py) |
+| 2c Train (on Kaggle) | [training/finetune_bdd.py](training/finetune_bdd.py) + [train_config.yaml](training/config/train_config.yaml) |
+| 2d Poll / Fetch | [training_run_service.py:495](backend/app/services/training_run_service.py#L495) `_await_kernel`, [:536](backend/app/services/training_run_service.py#L536) `_collect_adapter` |
+| DB model | [training_run.py](backend/app/models/training_run.py) (status constants) |
 
-## Reference
+**Saved to DB:** one `training_runs` row per run, updated at every stage: status, detail message, train and holdout pair counts,
+Kaggle kernel, adapter folder and the full log. The UI polls this row. The adapter files themselves stay on disk, not in the database.
 
-| Document | Covers |
+---
+
+## ③ Publish: make the model servable
+
+A LoRA adapter can't be run on its own. It has to be converted and loaded into a model runtime.
+**Publish** does this in the background (it is also polled):
+
+1. Checks that the base model (`qwen2.5:1.5b-instruct`) is already pulled in Ollama
+2. Converts the adapter to **GGUF** with `llama.cpp/convert_lora_to_gguf.py`, using an isolated `convert-venv`
+3. Runs `ollama create <model>`, which combines the base model and the adapter
+4. Points the **serving shim** at the new adapter
+
+### What is the serving shim?
+
+A small separate FastAPI app on port 9000 ([training/serve/app.py](training/serve/app.py)). It sits between the backend and Ollama
+and does two jobs: it **translates** the backend's request into an Ollama request, and it **guards** what comes back.
+
+```
+Backend  ──{acceptance_criteria}──►  Shim :9000  ──chat request──►  Ollama
+         ◄──{"scenarios":[...]}────              ◄──raw text──────
+```
+
+On each request it:
+
+1. **Translates** the request into an Ollama chat call (`messages`, `temperature 0.2`, JSON schema as `format`)
+2. **Caps the output**: at most 2 scenarios per numbered AC (3 minimum, 12 maximum; 5 if the AC isn't numbered). This stops the small model from repeating itself endlessly.
+3. **Validates** the answer against the app's BDD schema. Anything invalid or empty returns a `502` with the reason.
+
+It also checks, at startup, that Ollama prompts the model with the **same chat template** used in training. If the template is wrong, the output gets worse with no error. The result (`match` / `mismatch` / `unknown`) is on `GET /health`.
+
+The shim gives up after 10 s, before the backend's 12 s limit, so a failure always comes back with a reason.
+
+**Code that runs:**
+
+| Step | File |
 |---|---|
-| [`training/README.md`](../training/README.md) | The pipeline, and driving it by hand |
-| [`training/KAGGLE.md`](../training/KAGGLE.md) | Kaggle setup and every gotcha — read before a first run |
-| [`training/serve/README.md`](../training/serve/README.md) | The serving contract, the conversion paths that failed, the serving decision |
-| [`training/CORPUS.md`](../training/CORPUS.md) | Corpus sources, licences, commit SHAs |
-| [`training/RUN_LOG.md`](../training/RUN_LOG.md) | Measured results of each run |
-| [`docs/evaluation-report.md`](evaluation-report.md) | Whether the fine-tune beat the general LLM |
+| `POST /training/runs/{id}/serve` | [training.py:365](backend/app/api/v1/training.py#L365) |
+| Publish worker | [model_serving_service.py](backend/app/services/model_serving_service.py): `start_publish` L486 → `_publish` L414 → `_convert` L303 → `_register` L333 → `_point_shim_at` L378 |
+| Shim | [training/serve/app.py](training/serve/app.py): `/health` L520, `/adapter` L551, `/` (generate) L590 |
+
+**Saved to DB:** the same `training_runs` row gets the publish progress: `serve_status` (`publishing` → `served` or `failed`), a detail message and the served model name.
+
+> Needs one-time operator setup: a local llama.cpp checkout, `convert-venv`, Ollama, and the shim process running.
+> `GET /training/serving-readiness` tells the UI what is missing. For the manual steps, see [docs/finetune.md](docs/finetune.md).
+
+---
+
+## ④ Use it: BDD generation with the fine-tuned model
+
+![Runtime path of a fine-tuned generation](docs/diagrams/finetune/runtime.png)
+
+- The toggle is **only enabled if the model is actually served**. `GET /bdd/fine-tuned-status` asks the shim for its model name,
+  then asks Ollama whether that model is loaded.
+- **No fallback.** If the shim is down, slow (over 12 s), or returns bad JSON, generation **fails with an error**
+  rather than switching to the general LLM. This way, output labelled "fine-tuned" really comes from the fine-tuned model.
+  It is controlled by `FINE_TUNED_ALLOW_FALLBACK=false` in `.env`.
+
+**Code that runs:**
+
+| Step | File |
+|---|---|
+| Toggle | [FineTunedToggle.tsx](frontend/src/components/model/FineTunedToggle.tsx), [useFineTunedStatus.ts](frontend/src/lib/hooks/useFineTunedStatus.ts) |
+| Status check | [bdd.py:359](backend/app/api/v1/bdd.py#L359) → [fine_tuned_serving.py](backend/app/services/fine_tuned_serving.py) `status()` |
+| Provider selection | [bdd_service.py:98](backend/app/services/bdd_service.py#L98) → [factory.py](backend/app/services/bdd_model/factory.py) |
+| Call (raises on failure) | [fine_tuned_provider.py](backend/app/services/bdd_model/fine_tuned_provider.py) `generate_bdd` → `_fallback` raises because fallback is off |
+
+---
+
+## ⑤ Evaluate: was it worth it?
+
+These are two panels on the same page. They run the **same AC through both models** and compare the results:
+
+- **Quick comparison**: one ticket or pasted AC, both outputs side by side, nothing saved → `POST /evaluation/compare`
+- **Evaluation runs**: a batch over several tickets, saved as a report → `POST /evaluation/runs`
+
+Evaluation always calls the fine-tuned model with **`allow_fallback=False`**, whatever `.env` says, so a failed
+call shows up as a failure instead of general-LLM output in the "fine-tuned" column.
+
+**Code:** [evaluation.py](backend/app/api/v1/evaluation.py) (`compare_models` L129, `run_batch_comparison` L219), UI in `components/evaluation/`.
+
+**Saved to DB:** only evaluation runs save anything: one `evaluation_results` row per ticket per model, holding the AC, the generated scenarios,
+which model actually answered, latency, and whether it succeeded. Quick comparison saves nothing.
+
+---
+
+## ⑥ Start over
+
+This deletes **everything**: dataset rows and storage objects, runs, adapters in `training/outputs/`, evaluation rows,
+the Kaggle dataset and kernels, and the model in Ollama. It is refused (409) while a run is in progress.
+
+**DB:** deletes this user's rows from `training_datasets`, `training_runs` and `evaluation_results`.
+
+**Code:** [WipeTrainingDataPanel.tsx](frontend/src/components/training/WipeTrainingDataPanel.tsx) → [training.py:424](backend/app/api/v1/training.py#L424) → `wipe_all_training_data` in [training_run_service.py](backend/app/services/training_run_service.py#L869).
+
+---
+
+## Some key points
+
+1. **Only one training run at a time, across all users.** `training/data`, the Kaggle dataset, and the kernel are shared resources.
+2. **A server restart kills an active run.** On startup, [main.py](backend/app/main.py) calls `abandon_orphaned_runs()`, which marks those runs as failed so they can't block new runs.
+3. **Training uses Kaggle's GPU, not ours.** It needs `KAGGLE_USERNAME` and `KAGGLE_KEY` in `.env`, plus a phone-verified Kaggle account.
+4. **`training/` is not in the Docker image.** Fine-tuning only works when the backend runs from a full checkout of the repo.
+5. **No fallback to the general LLM.** With `FINE_TUNED_ALLOW_FALLBACK=false`, a fine-tuned failure is an error the user sees. The backend log line `bdd_model.generation … effective=… reason=…` says why.
+
+## File cheat-sheet
+
+| Layer | Most important file |
+|---|---|
+| Page | [frontend/src/app/fine-tune/page.tsx](frontend/src/app/fine-tune/page.tsx) |
+| API | [backend/app/api/v1/training.py](backend/app/api/v1/training.py) |
+| Upload validation | [backend/app/services/training_data_service.py](backend/app/services/training_data_service.py) |
+| **Training orchestrator** | [backend/app/services/training_run_service.py](backend/app/services/training_run_service.py) |
+| Publish to Ollama | [backend/app/services/model_serving_service.py](backend/app/services/model_serving_service.py) |
+| Dataset builder | [training/build_dataset.py](training/build_dataset.py) |
+| Kaggle driver | [training/kaggle_run.py](training/kaggle_run.py) |
+| Actual training | [training/finetune_bdd.py](training/finetune_bdd.py) |
+| Serving shim | [training/serve/app.py](training/serve/app.py) |
+| Runtime use | [backend/app/services/bdd_model/fine_tuned_provider.py](backend/app/services/bdd_model/fine_tuned_provider.py) |
+
+Deeper docs: [docs/finetune.md](docs/finetune.md) (operator setup), [training/README.md](training/README.md) (pipeline details), [training/KAGGLE.md](training/KAGGLE.md) (Kaggle gotchas).
