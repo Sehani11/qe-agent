@@ -22,7 +22,7 @@ import { Button } from "@/components/ui/button";
 import { SkeletonRows } from "@/components/ui/loaders";
 import { useToast } from "@/components/ui/toast";
 
-const MAX_BYTES = 10 * 1024 * 1024; // 10 MB — matches backend _MAX_UPLOAD_BYTES
+const MAX_BYTES = 20 * 1024 * 1024; // 20 MB — matches backend _MAX_UPLOAD_BYTES
 const ACCEPT_RE = /\.(feature|jsonl|csv)$/i;
 
 function ErrorNote({ message }: { message: string }) {
@@ -78,7 +78,7 @@ export default function TrainingDataPanel() {
         }
         const tooBig = files.find((f) => f.size > MAX_BYTES);
         if (tooBig) {
-            setValidation(`${tooBig.name} is too large. Maximum size is 10 MB.`);
+            setValidation(`${tooBig.name} is too large. Maximum size is 20 MB.`);
             return;
         }
         setValidation(null);
@@ -148,7 +148,7 @@ export default function TrainingDataPanel() {
                     written in a spreadsheet,{" "}
                     <code className="font-mono text-foreground">.feature</code> files, or a{" "}
                     <code className="font-mono text-foreground">.jsonl</code> dataset of
-                    training pairs (max 10 MB each). Each file is checked with the same
+                    training pairs (max 20 MB each). Each file is checked with the same
                     rules the dataset builder applies, so anything accepted here is usable
                     for training.
                 </p>

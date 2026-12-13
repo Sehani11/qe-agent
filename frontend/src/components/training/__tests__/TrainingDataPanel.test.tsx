@@ -134,12 +134,12 @@ describe("upload", () => {
 
     it("rejects a file over the size limit before hitting the network", () => {
         render(<TrainingDataPanel />);
-        selectFiles([makeFile("huge.jsonl", 11 * 1024 * 1024)]);
+        selectFiles([makeFile("huge.jsonl", 21 * 1024 * 1024)]);
 
         fireEvent.click(screen.getByRole("button", { name: "Upload" }));
 
         expect(uploadMutate).not.toHaveBeenCalled();
-        expect(screen.getByText(/maximum size is 10 MB/i)).toBeInTheDocument();
+        expect(screen.getByText(/maximum size is 20 MB/i)).toBeInTheDocument();
     });
 
     it("shows a loader while the upload is in flight", () => {

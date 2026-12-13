@@ -151,11 +151,14 @@ async def test_readiness_passes_when_everything_answers(monkeypatch, toolchain):
 # ---------------------------------------------------------------------------
 
 
-async def test_registering_sends_the_base_and_no_template(monkeypatch, tmp_path):
-    """The Modelfile equivalent is two things: the base to inherit from, and
-    the adapter. NOT a template — chat_template.jinja is Jinja and Ollama reads
-    Go, so sending it would break the very prompt format it describes."""
-    gguf = tmp_path / "bdd-lora-f16.gguf"
+async def test_registering_sends_one_self_contained_file_and_no_template(
+    monkeypatch, tmp_path
+):
+    """The merged GGUF is the whole model: no base to inherit from and no
+    adapters, which Ollama 0.40 refuses outright. NOT a template either —
+    chat_template.jinja is Jinja and Ollama reads Go, so sending it would break
+    the very prompt format it describes."""
+    gguf = tmp_path / "bdd-lora-q8_0.gguf"
     gguf.write_bytes(b"gguf bytes")
     seen: list[httpx.Request] = []
 
@@ -169,16 +172,16 @@ async def test_registering_sends_the_base_and_no_template(monkeypatch, tmp_path)
         lambda **_: _RealAsyncClient(transport=httpx.MockTransport(handler)),
     )
 
-    await model_serving_service._register(
-        "http://runtime.test:11434", "bdd-lora", "qwen2.5:1.5b-instruct", gguf
-    )
+    await model_serving_service._register("http://runtime.test:11434", "bdd-lora", gguf)
 
     blob, create = seen
     assert blob.url.path.startswith("/api/blobs/sha256:")
+    assert blob.content == b"gguf bytes"  # streamed, but every byte arrives
     body = json.loads(create.content)
     assert body["model"] == "bdd-lora"
-    assert body["from"] == "qwen2.5:1.5b-instruct"
-    assert next(iter(body["adapters"].values())).startswith("sha256:")
+    assert body["files"] == {gguf.name: blob.url.path.removeprefix("/api/blobs/")}
+    assert "from" not in body
+    assert "adapters" not in body
     assert "template" not in body
 
 
@@ -195,9 +198,7 @@ async def test_a_runtime_refusal_is_reported_not_raised_raw(monkeypatch, tmp_pat
         ),
     )
     with pytest.raises(ModelServingError) as exc:
-        await model_serving_service._register(
-            "http://runtime.test:11434", "m", "base", gguf
-        )
+        await model_serving_service._register("http://runtime.test:11434", "m", gguf)
     assert "unknown base model" in exc.value.message
 
 
@@ -311,22 +312,36 @@ def publish_env(monkeypatch, tmp_path):
     return {"adapter": adapter, "written": written}
 
 
-async def test_a_missing_base_in_the_runtime_names_the_pull_command(
+async def test_publishing_does_not_need_the_base_in_the_runtime(
     monkeypatch, publish_env
 ):
-    """The adapter is useless without the base it trained on, and `ollama pull`
-    is the fix — so the message is the command rather than a description."""
+    """The adapter is merged into a self-contained GGUF, so a runtime without
+    the base pulled is no longer a reason to refuse — it must not even ask."""
 
-    async def absent(runtime, tag):
-        return False
+    async def must_not_ask(runtime, tag):
+        raise AssertionError("the base no longer has to be in the runtime")
 
-    monkeypatch.setattr(fine_tuned_serving, "model_exists", absent)
+    converted: list[str] = []
+
+    async def convert(adapter, hf_base, outfile):
+        converted.append(hf_base)
+        outfile.write_bytes(b"gguf")
+
+    async def register(runtime, model, gguf):
+        assert gguf.name == "bdd-lora-1.5b-q8_0.gguf"
+
+    async def point(adapter):
+        return None
+
+    monkeypatch.setattr(fine_tuned_serving, "model_exists", must_not_ask)
+    monkeypatch.setattr(model_serving_service, "_convert", convert)
+    monkeypatch.setattr(model_serving_service, "_register", register)
+    monkeypatch.setattr(model_serving_service, "_point_shim_at", point)
 
     await model_serving_service._publish("run-1", "training/outputs/run-abc123")
 
-    written = publish_env["written"]
-    assert written["serve_status"] == SERVE_FAILED
-    assert "ollama pull qwen2.5:1.5b-instruct" in written["serve_detail"]
+    assert publish_env["written"]["serve_status"] == SERVE_SERVED
+    assert converted == ["Qwen/Qwen2.5-1.5B-Instruct"]
 
 
 async def test_a_successful_publish_records_the_served_name(monkeypatch, publish_env):
@@ -336,7 +351,7 @@ async def test_a_successful_publish_records_the_served_name(monkeypatch, publish
     async def convert(adapter, hf_base, outfile):
         outfile.write_bytes(b"gguf")
 
-    async def register(runtime, model, base_tag, gguf):
+    async def register(runtime, model, gguf):
         pass
 
     async def point(adapter):
@@ -368,7 +383,7 @@ async def test_a_stale_template_is_reported_on_an_otherwise_good_publish(
     async def convert(adapter, hf_base, outfile):
         outfile.write_bytes(b"gguf")
 
-    async def register(runtime, model, base_tag, gguf):
+    async def register(runtime, model, gguf):
         pass
 
     async def point(adapter):

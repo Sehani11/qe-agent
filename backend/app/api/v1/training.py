@@ -41,9 +41,9 @@ from app.services.training_run_service import TrainingRunError
 
 router = APIRouter()
 
-# Max size per uploaded file (10 MB). A .feature file is capped far lower by
+# Max size per uploaded file (20 MB). A .feature file is capped far lower by
 # the parser's own MAX_FILE_CHARS; this bound is really for .jsonl corpora.
-_MAX_UPLOAD_BYTES = 10 * 1024 * 1024
+_MAX_UPLOAD_BYTES = 20 * 1024 * 1024
 
 
 @router.get("/datasets", response_model=list[TrainingDatasetResponse])

@@ -294,7 +294,7 @@ def test_unsupported_extension_is_rejected(client_as_user_a, storage):
 def test_oversize_file_is_rejected_and_never_stored(client_as_user_a, storage):
     db = _db_for_write()
     app.dependency_overrides[get_db] = lambda: db
-    oversize = b"x" * (10 * 1024 * 1024 + 10)
+    oversize = b"x" * (20 * 1024 * 1024 + 10)
 
     resp = client_as_user_a.post(
         "/api/v1/training/datasets",
