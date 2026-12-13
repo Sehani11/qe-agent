@@ -92,6 +92,7 @@ bash cfn/bootstrap.sh    # = setup-infra.sh + deploy.sh
 | `cfn/deploy-backend.sh` | After any change in `backend/` |
 | `cfn/deploy-frontend.sh` | After any change in `frontend/` |
 | `cfn/deploy.sh` | Both at once |
+| `cfn/deploy-model.sh` | Shipping a fine-tuned model run to the model server (see *Fine-tuned BDD model*) |
 | `cfn/bootstrap.sh` | First-time deploy (just calls setup-infra + deploy) |
 
 ### `cfn/setup-infra.sh` — what it does (idempotent)
@@ -168,6 +169,70 @@ aws ec2 start-instances --instance-ids "$INSTANCE_ID" --region ap-south-1
 ```
 
 > The Elastic IP keeps the same public IP across stop/start — your Amplify frontend's `NEXT_PUBLIC_API_URL` stays valid.
+
+---
+
+## Fine-tuned BDD model (optional model server)
+
+The fine-tuned model runs on its **own CPU instance** (`c7i.2xlarge` by default, running
+Ollama + the BDD shim), not on the backend box. It is off by default; nothing below
+changes the stack until you enable it. It uses the standard On-Demand quota, so no
+quota request is needed.
+
+```
+browser ─► CloudFront (60 s limit) ─► backend EC2 :8000 ─► model EC2 :9000 (private IP)
+                                                            shim ─► Ollama (Docker network only)
+```
+
+**The time limit:** every `/api/*` call goes through CloudFront, whose origin read timeout
+is 60 s. In the cloud the backend timeout is 55 s and the shim's is 50 s (set by the
+scripts, not by `.env`). `deploy-model.sh` ends with a **timing test**: one realistic
+three-AC request, the same payload the app sends. It prints one of:
+
+| Verdict | Meaning | Do |
+|---|---|---|
+| `FITS` | ≤ 40 s | Nothing |
+| `TIGHT` | 41–50 s | Longer tickets will time out: `MODEL_INSTANCE_TYPE=c7i.4xlarge bash cfn/setup-infra.sh`, then re-run `deploy-model.sh` |
+| `TOO SLOW` | > 50 s | Same as above; if `c7i.4xlarge` is also too slow, generation must become async (job + polling) |
+
+**Deploy it:**
+
+```bash
+# 1. Create the model server, model bucket and security group
+ENABLE_MODEL_SERVER=true bash cfn/setup-infra.sh
+
+# 2. Backend image must exist in ECR (the shim runs from it)
+bash cfn/deploy-backend.sh
+
+# 3. Upload the merged GGUF + Modelfile + chat_template.jinja, start Ollama + shim,
+#    and run the timing test (read the BENCH VERDICT line)
+bash cfn/deploy-model.sh training/outputs/run-6
+
+# 4. Point the backend at the model server's private IP
+bash cfn/deploy-backend.sh
+```
+
+The run folder must already hold the merged GGUF; see `docs/commands.md` §6. Nothing
+is converted on the server. To ship a new run, repeat step 3 with its folder.
+
+**Stop it between demos.** It is billed per hour while it runs (more than the backend's
+`t3.small`); the backend keeps working without it.
+
+```bash
+MODEL_ID=$(aws cloudformation describe-stacks --stack-name qe-agent --region ap-south-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ModelServerInstanceId'].OutputValue" --output text)
+aws ec2 stop-instances  --instance-ids "$MODEL_ID" --region ap-south-1
+aws ec2 start-instances --instance-ids "$MODEL_ID" --region ap-south-1   # containers restart on boot
+```
+
+While it is stopped, a session with *Use fine-tuned model* on fails after the 55 s
+timeout (or falls back to the general LLM if `FINE_TUNED_ALLOW_FALLBACK=true`).
+
+**Logs:** `aws ssm start-session --target "$MODEL_ID" --region ap-south-1`, then
+`sudo docker logs -f qe-shim` / `sudo docker logs -f qe-ollama`.
+
+**Remove it:** empty the bucket (`aws s3 rm s3://qe-agent-prod-models-<account-id> --recursive`),
+then `ENABLE_MODEL_SERVER=false bash cfn/setup-infra.sh`.
 
 ---
 

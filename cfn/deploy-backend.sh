@@ -181,6 +181,34 @@ for KEY in "${BACKEND_ENV_KEYS[@]}"; do
   put_ssm "/qe-agent/env/$KEY" "$(read_env "$KEY")"
 done
 
+# ── 2e. Cloud overrides for the fine-tuned BDD model ─────────────────────────
+# .env is written for LOCAL serving (shim on localhost:9000, minutes-long CPU
+# timeouts). Neither works here: localhost inside the backend container is the
+# container itself, and CloudFront cuts /api/* requests off at 60 s
+# (OriginReadTimeout). So the endpoint comes from the stack and the timeout is
+# capped under that limit. deploy-model.sh's timing test shows whether the
+# model server is fast enough to answer inside it.
+echo ""
+echo "=== Step 2e: Fine-tuned model endpoint ==="
+CLOUD_FINE_TUNED_TIMEOUT_SECONDS=55   # > shim's 50 (deploy-model.sh), < CloudFront's 60
+MODEL_IP=$(aws cloudformation describe-stacks \
+  --stack-name "$STACK_NAME" --region "$REGION" \
+  --query "Stacks[0].Outputs[?OutputKey=='ModelServerPrivateIp'].OutputValue" --output text 2>/dev/null || echo "")
+if [ -n "$MODEL_IP" ] && [ "$MODEL_IP" != "None" ]; then
+  put_ssm "/qe-agent/env/FINE_TUNED_MODEL_ENDPOINT" "http://$MODEL_IP:9000/"
+  put_ssm "/qe-agent/env/FINE_TUNED_MODEL_TIMEOUT_SECONDS" "$CLOUD_FINE_TUNED_TIMEOUT_SECONDS"
+  echo "  Backend -> model server at http://$MODEL_IP:9000/ (timeout ${CLOUD_FINE_TUNED_TIMEOUT_SECONDS}s)"
+else
+  # No model server: a localhost endpoint from .env would only ever fail, so
+  # clear it, and don't make fine-tuned the default for every session.
+  put_ssm "/qe-agent/env/FINE_TUNED_MODEL_ENDPOINT" ""
+  if [ "$(read_env BDD_MODEL_PROVIDER)" = "fine_tuned" ]; then
+    put_ssm "/qe-agent/env/BDD_MODEL_PROVIDER" "general_llm"
+    echo "  No model server in the stack — BDD_MODEL_PROVIDER forced to general_llm."
+    echo "  (Enable one with: ENABLE_MODEL_SERVER=true bash cfn/setup-infra.sh)"
+  fi
+fi
+
 # ── 3. Trigger redeploy on EC2 via SSM Run Command ───────────────────────────
 echo ""
 echo "=== Step 3: Triggering redeploy on EC2 via SSM ==="

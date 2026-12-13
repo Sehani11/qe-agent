@@ -258,6 +258,44 @@ if [ -z "$AMI_ID" ]; then
   echo "  Resolved latest AL2023 AMI: $AMI_ID"
 fi
 
+# ── Fine-tuned model server (CPU; Ollama + BDD shim) ─────────────────────────
+# ENABLE_MODEL_SERVER=true|false turns it on/off. When unset, the stack's
+# CURRENT setting is kept — so re-running this script for a secret rotation can
+# never terminate the model server by accident.
+if [ -z "${ENABLE_MODEL_SERVER:-}" ] && [ "$STACK_STATUS" != "DOES_NOT_EXIST" ]; then
+  ENABLE_MODEL_SERVER=$(aws cloudformation describe-stacks \
+    --stack-name "$STACK_NAME" --region "$REGION" \
+    --query "Stacks[0].Parameters[?ParameterKey=='EnableModelServer'].ParameterValue" \
+    --output text 2>/dev/null || echo "")
+fi
+[ "${ENABLE_MODEL_SERVER:-}" = "true" ] || ENABLE_MODEL_SERVER="false"
+MODEL_INSTANCE_TYPE="${MODEL_INSTANCE_TYPE:-c7i.2xlarge}"
+
+MODEL_AMI_ID=""
+if [ "$ENABLE_MODEL_SERVER" = "true" ]; then
+  # Same pinning rule as the backend: never let a newer AMI replace a running
+  # model server (it would get a new private IP and lose its pulled images).
+  EXISTING_MODEL_ID=$(aws cloudformation describe-stacks \
+    --stack-name "$STACK_NAME" --region "$REGION" \
+    --query "Stacks[0].Outputs[?OutputKey=='ModelServerInstanceId'].OutputValue" \
+    --output text 2>/dev/null || echo "")
+  if [ -n "$EXISTING_MODEL_ID" ] && [ "$EXISTING_MODEL_ID" != "None" ]; then
+    MODEL_AMI_ID=$(aws ec2 describe-instances \
+      --instance-ids "$EXISTING_MODEL_ID" --region "$REGION" \
+      --query 'Reservations[0].Instances[0].ImageId' --output text 2>/dev/null || echo "")
+    echo "  Pinning ModelAmiId=$MODEL_AMI_ID (running model server AMI)."
+  fi
+  if [ -z "$MODEL_AMI_ID" ] || [ "$MODEL_AMI_ID" = "None" ]; then
+    MODEL_AMI_ID=$(aws ssm get-parameter \
+      --name "/aws/service/ami-amazon-linux-latest/al2023-ami-kernel-default-x86_64" \
+      --region "$REGION" --query 'Parameter.Value' --output text)
+    echo "  Resolved latest AL2023 AMI for the model server: $MODEL_AMI_ID"
+  fi
+  echo "  Model server: ON ($MODEL_INSTANCE_TYPE, CPU)."
+else
+  echo "  Model server: off (ENABLE_MODEL_SERVER=true to create it)."
+fi
+
 aws cloudformation deploy \
   --stack-name "$STACK_NAME" \
   --template-file cfn/qe-agent.yaml \
@@ -267,7 +305,10 @@ aws cloudformation deploy \
   --parameter-overrides \
       Env="$ENV" \
       InstanceType="t3.small" \
-      LatestAmiId="$AMI_ID"
+      LatestAmiId="$AMI_ID" \
+      EnableModelServer="$ENABLE_MODEL_SERVER" \
+      ModelInstanceType="$MODEL_INSTANCE_TYPE" \
+      ModelAmiId="$MODEL_AMI_ID"
 echo "  Stack deployed."
 
 # ── Print outputs ────────────────────────────────────────────────────────────
@@ -300,4 +341,10 @@ echo "    aws ssm start-session --target $INSTANCE_ID --region $REGION"
 echo ""
 echo "  Next: deploy backend image + frontend:"
 echo "    bash cfn/deploy.sh"
+if [ "$ENABLE_MODEL_SERVER" = "true" ]; then
+  echo ""
+  echo "  Then the fine-tuned model (after the backend image exists):"
+  echo "    bash cfn/deploy-model.sh training/outputs/run-6"
+  echo "    bash cfn/deploy-backend.sh   # points the backend at the model server"
+fi
 echo "============================================================"

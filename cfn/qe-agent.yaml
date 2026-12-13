@@ -44,11 +44,45 @@ Parameters:
       fresh deploys; on updates it pins to the running instance's AMI to
       prevent accidental EC2 replacement.
 
+  # ── Fine-tuned BDD model server (optional) ──────────────────────────────────
+  # A separate instance running Ollama + the BDD shim (training/serve/app.py).
+  # Kept off the backend box so it can be stopped between demos without taking
+  # the app down, and so the backend instance is never replaced to add it.
+  # The model itself is uploaded by cfn/deploy-model.sh, not baked in here.
+
+  EnableModelServer:
+    Type: String
+    Default: "false"
+    AllowedValues: ["true", "false"]
+    Description: >
+      Create the model server, its S3 model bucket and security group.
+      Setting this back to "false" TERMINATES the instance and deletes the bucket
+      (empty it first — see cfn/teardown.sh).
+
+  ModelInstanceType:
+    Type: String
+    Default: c7i.2xlarge
+    AllowedValues: [c7i.xlarge, c7i.2xlarge, c7i.4xlarge]
+    Description: >
+      CPU instance type for the model server (standard On-Demand quota — no GPU
+      quota request needed). Every /api/* call must finish inside CloudFront's
+      60 s origin timeout; deploy-model.sh measures generation speed so you can
+      tell whether this size is enough. c7i.4xlarge if c7i.2xlarge is too slow.
+
+  ModelAmiId:
+    Type: String
+    Default: ""
+    Description: >
+      AMI for the model server. setup-infra.sh resolves the latest Amazon Linux
+      2023 AMI on first create and pins the running instance's AMI on updates
+      (same reason as LatestAmiId).
+
 # ─────────────────────────────────────────────────────────────────────────────
 # Conditions
 # ─────────────────────────────────────────────────────────────────────────────
 Conditions:
   HasKeyName: !Not [!Equals [!Ref KeyName, ""]]
+  HasModelServer: !Equals [!Ref EnableModelServer, "true"]
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Resources
@@ -334,6 +368,104 @@ Resources:
           /opt/qe-agent/run-backend.sh  || echo "Backend first-boot skipped (image not yet pushed)."
           /opt/qe-agent/run-frontend.sh || echo "Frontend first-boot skipped (image not yet pushed)."
 
+  # ── Fine-tuned model server (only when EnableModelServer=true) ──────────────
+  # Ollama + the BDD shim on their own instance. The backend reaches the shim on the
+  # instance's PRIVATE IP, port 9000; nothing on this box is reachable from the
+  # internet (the shim has no auth). Ollama's 11434 is not published at all —
+  # only the shim container can reach it, over a private Docker network.
+
+  ModelBucket:
+    Type: AWS::S3::Bucket
+    Condition: HasModelServer
+    Properties:
+      BucketName: !Sub qe-agent-${Env}-models-${AWS::AccountId}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+
+  # Attached to the shared instance role: the model server needs ECR pull (it
+  # runs the shim from the backend image) and SSM, which that role already has.
+  ModelBucketReadPolicy:
+    Type: AWS::IAM::Policy
+    Condition: HasModelServer
+    Properties:
+      PolicyName: ModelBucketRead
+      Roles:
+        - !Ref BackendInstanceRole
+      PolicyDocument:
+        Version: "2012-10-17"
+        Statement:
+          - Effect: Allow
+            Action: s3:ListBucket
+            Resource: !GetAtt ModelBucket.Arn
+          - Effect: Allow
+            Action: s3:GetObject
+            Resource: !Sub ${ModelBucket.Arn}/*
+
+  ModelSecurityGroup:
+    Type: AWS::EC2::SecurityGroup
+    Condition: HasModelServer
+    Properties:
+      GroupDescription: qe-agent fine-tuned model server - shim reachable from backend only
+      VpcId: !Ref VPC
+      SecurityGroupIngress:
+        - IpProtocol: tcp
+          FromPort: 9000
+          ToPort: 9000
+          SourceSecurityGroupId: !Ref BackendSecurityGroup
+          Description: BDD shim - from the backend instance only
+      Tags:
+        - Key: Name
+          Value: !Sub qe-agent-${Env}-model-sg
+
+  ModelServerInstance:
+    Type: AWS::EC2::Instance
+    Condition: HasModelServer
+    DependsOn: ModelBucketReadPolicy
+    Properties:
+      InstanceType: !Ref ModelInstanceType
+      ImageId: !Ref ModelAmiId
+      IamInstanceProfile: !Ref BackendInstanceProfile
+      SubnetId: !Ref PublicSubnet
+      SecurityGroupIds:
+        - !Ref ModelSecurityGroup
+      # AL2023's default 8 GB root can't hold the Ollama + backend images plus
+      # the model twice (the S3 copy and Ollama's own blob store).
+      BlockDeviceMappings:
+        - DeviceName: /dev/xvda
+          Ebs:
+            VolumeSize: 30
+            VolumeType: gp3
+            DeleteOnTermination: true
+      Tags:
+        - Key: Name
+          Value: !Sub qe-agent-${Env}-model
+        - Key: Project
+          Value: qe-agent
+      # Only bootstraps. The real setup lives in cfn/model-server/run-model.sh,
+      # fetched from S3 on every deploy — UserData runs on first boot only, so
+      # anything put here could never be updated on a running instance.
+      UserData:
+        Fn::Base64: !Sub |
+          #!/bin/bash
+          set -eux
+          command -v aws >/dev/null 2>&1 || dnf install -y awscli-2
+          mkdir -p /opt/qe-agent
+          echo "${ModelBucket}" > /opt/qe-agent/model-bucket
+          # First boot: the model is usually not uploaded yet — deploy-model.sh
+          # runs this again once it is.
+          if aws s3 cp "s3://${ModelBucket}/run-model.sh" /opt/qe-agent/run-model.sh; then
+            bash /opt/qe-agent/run-model.sh || echo "Model first-boot setup failed; re-run cfn/deploy-model.sh."
+          else
+            echo "Model not uploaded yet - run cfn/deploy-model.sh."
+          fi
+
   # ── CloudFront Function ─────────────────────────────────────────────────────
   # Copies the viewer's Host header into X-Forwarded-Host before the request
   # reaches the origin. Without this, Next.js 15+ CSRF guard rejects Server
@@ -490,3 +622,20 @@ Outputs:
   EcrFrontendRepo:
     Description: ECR repository name for the frontend image
     Value: !Ref FrontendRepo
+
+  ModelServerInstanceId:
+    Condition: HasModelServer
+    Description: Model server instance ID (cfn/deploy-model.sh targets it via SSM)
+    Value: !Ref ModelServerInstance
+
+  ModelServerPrivateIp:
+    Condition: HasModelServer
+    Description: >
+      Private IP the backend uses for FINE_TUNED_MODEL_ENDPOINT. Stable across
+      stop/start; changes only if the instance is replaced.
+    Value: !GetAtt ModelServerInstance.PrivateIp
+
+  ModelBucketName:
+    Condition: HasModelServer
+    Description: S3 bucket holding the GGUF, Modelfile, chat template and shim
+    Value: !Ref ModelBucket
