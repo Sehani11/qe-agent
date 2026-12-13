@@ -39,19 +39,19 @@ export default function FineTunePage() {
                 />
 
                 <div className="space-y-10">
-                    <section>
+                    {/* <section>
                         <h2>Training data</h2>
                         <p className="mb-4 mt-1.5 text-sm leading-relaxed text-muted-foreground">
                             Upload your own scenarios or ready-made training pairs. These
                             are what the fine-tuned model learns from.
                         </p>
                         <TrainingDataPanel />
-                    </section>
+                    </section> */}
 
                     {/* Between the data and the measurement, because that is
                         where it sits in the loop: nothing to train without the
                         section above, nothing to compare without this one. */}
-                    <section>
+                    {/* <section>
                         <h2>Training</h2>
                         <p className="mb-4 mt-1.5 text-sm leading-relaxed text-muted-foreground">
                             Turn what you uploaded into a fine-tuned model, and bring the
@@ -63,7 +63,7 @@ export default function FineTunePage() {
                                 datasets?.filter((d) => d.kind === "feature").length ?? 0
                             }
                         />
-                    </section>
+                    </section> */}
 {/* 
                     TODO(evaluation-runs): temporarily hidden — see TODO.md.
                         Restore this section and the SavedRunsPanel import above.
@@ -72,14 +72,14 @@ export default function FineTunePage() {
                         several tickets are what accumulates into a report, while
                         the check below is ad-hoc and saves nothing. */}
 
-                    <section>
+                    {/* <section>
                         <h2>Evaluation runs</h2>
                         <p className="mb-4 mt-1.5 text-sm leading-relaxed text-muted-foreground">
                             Batch runs across several tickets, kept so the two models can
                             be compared on more than one example.
                         </p>
                         <SavedRunsPanel />
-                    </section>
+                    </section> */}
                    
 
                     <section>
