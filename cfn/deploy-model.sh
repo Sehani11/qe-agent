@@ -28,6 +28,9 @@
 set -e
 sed -i 's/\r//' "$0" 2>/dev/null || true
 export MSYS_NO_PATHCONV=1
+# AWS CLI on Windows prints via cp1252; remote output (e.g. Ollama spinners)
+# holds characters it cannot encode, which aborts the CLI mid-deploy.
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 export MSYS2_ARG_CONV_EXCL='*'
 export AWS_PAGER=""
 
@@ -39,7 +42,9 @@ RUN_DIR="${1:-training/outputs/run-6}"
 # Ollama version verified to load this GGUF (Modelfile is a bare FROM, no
 # ADAPTER/TEMPLATE). Pinned so a new upstream release can't change serving
 # behaviour under a demo; bump deliberately.
-OLLAMA_IMAGE="ollama/ollama:0.32.0"
+# 0.32.0 hangs in llama-server's warm-up on c7i (AMX CPU) and never finishes
+# loading; 0.40.19 loads this GGUF in ~4 s there (verified 2026-12-13).
+OLLAMA_IMAGE="ollama/ollama:0.40.19"
 
 # Must stay under the backend's cloud FINE_TUNED_MODEL_TIMEOUT_SECONDS (set by
 # deploy-backend.sh), which must stay under CloudFront's 60 s origin timeout.

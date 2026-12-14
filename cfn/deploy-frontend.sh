@@ -11,6 +11,9 @@
 set -e
 sed -i 's/\r//' "$0" 2>/dev/null || true
 export MSYS_NO_PATHCONV=1
+# AWS CLI on Windows prints via cp1252; remote output (e.g. Ollama spinners)
+# holds characters it cannot encode, which aborts the CLI mid-deploy.
+export PYTHONUTF8=1 PYTHONIOENCODING=utf-8
 export MSYS2_ARG_CONV_EXCL='*'
 
 REGION="ap-south-1"

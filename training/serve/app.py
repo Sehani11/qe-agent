@@ -52,6 +52,7 @@ import logging
 import os
 import re
 import sys
+import time
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 from datetime import UTC, datetime
@@ -517,6 +518,43 @@ async def refresh_template_verdict() -> dict[str, object]:
     return _template_verdict
 
 
+_MODEL_LOADED_TTL_SECONDS = 60.0
+_model_loaded_cache: tuple[float, bool | None] | None = None
+
+
+async def model_loaded(refresh: bool = False) -> bool | None:
+    """Is MODEL_NAME registered in Ollama? None when Ollama cannot be asked.
+
+    Cached for a minute: /health is polled, and must not put an Ollama round
+    trip on every poll (slowest exactly when the model is saturated).
+    """
+    global _model_loaded_cache
+    now = time.monotonic()
+    if (
+        not refresh
+        and _model_loaded_cache is not None
+        and now - _model_loaded_cache[0] < _MODEL_LOADED_TTL_SECONDS
+    ):
+        return _model_loaded_cache[1]
+    result = await _ask_ollama_for_model()
+    _model_loaded_cache = (now, result)
+    return result
+
+
+async def _ask_ollama_for_model() -> bool | None:
+    """Ollama answers `/api/show` with 404 for a name it does not have."""
+    try:
+        async with httpx.AsyncClient(timeout=5.0) as client:
+            response = await client.post(
+                f"{OLLAMA_BASE_URL}/api/show", json={"model": MODEL_NAME}
+            )
+    except httpx.HTTPError:
+        return None
+    if response.status_code == 404:
+        return False
+    return True if response.is_success else None
+
+
 @app.get("/health")
 async def health(refresh: bool = False) -> dict[str, object]:
     """Liveness plus the configuration that is easy to get wrong.
@@ -533,6 +571,10 @@ async def health(refresh: bool = False) -> dict[str, object]:
     return {
         "status": "ok",
         "model": MODEL_NAME,
+        # Answered here, not by the caller: OLLAMA_BASE_URL is often a name
+        # only this host can resolve (e.g. `qe-ollama` on a Docker network),
+        # so a backend on another machine cannot ask Ollama itself.
+        "model_loaded": await model_loaded(refresh=refresh),
         "ollama": OLLAMA_BASE_URL,
         "timeout_seconds": REQUEST_TIMEOUT_SECONDS,
         "adapter_dir": str(ADAPTER_DIR),
