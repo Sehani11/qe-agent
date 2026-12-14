@@ -130,9 +130,18 @@ async def status() -> dict[str, object]:
     # Only checkable when the shim says which runtime it uses — with none
     # reported there is no second opinion to get, and the name it gave is the
     # only evidence available.
+    # A shim that reports `model_loaded` has already asked its runtime, and
+    # is the only one that can when the runtime URL is a name local to the
+    # shim's host (e.g. `http://qe-ollama:11434` on the cloud model server).
+    # Older shims don't report it; for those, ask the runtime directly.
     runtime = body.get("ollama")
-    if isinstance(runtime, str) and runtime:
-        exists = await model_exists(runtime, model)
+    checkable = "model_loaded" in body or (isinstance(runtime, str) and runtime)
+    if checkable:
+        if "model_loaded" in body:
+            loaded = body["model_loaded"]
+            exists = loaded if isinstance(loaded, bool) else None
+        else:
+            exists = await model_exists(runtime, model)
         if exists is False:
             return {
                 "available": False,

@@ -539,11 +539,18 @@ async def test_health_reports_the_template_verdict(monkeypatch):
         return "<|im_start|>"
 
     monkeypatch.setattr(shim, "fetch_served_template", _served)
+    monkeypatch.setattr(shim, "_model_loaded_cache", None)
+
+    async def _loaded():
+        return True
+
+    monkeypatch.setattr(shim, "_ask_ollama_for_model", _loaded)
 
     body = await shim.health()
 
     assert body["status"] == "ok"
     assert body["chat_template"]["verified"] is True
+    assert body["model_loaded"] is True
     assert "adapter_dir" in body
 
 
@@ -555,23 +562,33 @@ async def test_health_serves_a_cached_verdict_rather_than_calling_ollama(monkeyp
     at startup and on explicit ?refresh=true.
     """
     calls = 0
+    model_checks = 0
 
     async def _served():
         nonlocal calls
         calls += 1
         return "<|im_start|>"
 
+    async def _loaded():
+        nonlocal model_checks
+        model_checks += 1
+        return True
+
     monkeypatch.setattr(shim, "_template_verdict", None)
     monkeypatch.setattr(shim, "load_training_template", lambda: "<|im_start|>")
     monkeypatch.setattr(shim, "fetch_served_template", _served)
+    monkeypatch.setattr(shim, "_model_loaded_cache", None)
+    monkeypatch.setattr(shim, "_ask_ollama_for_model", _loaded)
 
     await shim.health()  # cold: computes once
     await shim.health()
     await shim.health()
     assert calls == 1, "cached verdict should be reused"
+    assert model_checks == 1, "cached model_loaded should be reused"
 
     await shim.health(refresh=True)
     assert calls == 2, "?refresh=true must re-check"
+    assert model_checks == 2, "?refresh=true must re-check the model too"
 
 
 async def test_a_model_backend_timeout_is_mapped_to_502(monkeypatch):

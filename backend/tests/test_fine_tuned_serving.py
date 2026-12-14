@@ -105,6 +105,40 @@ class TestStatus:
         assert result["available"] is False
         assert "runtime is not responding" in str(result["detail"])
 
+    async def test_the_shims_own_model_check_is_used_not_the_runtime_url(
+        self, shim
+    ):
+        """In the cloud the runtime URL (`http://qe-ollama:11434`) only
+        resolves on the model server. A shim that reports `model_loaded` has
+        asked Ollama itself; the backend must not try to reach it."""
+        calls = shim(
+            lambda request: httpx.Response(
+                200,
+                json=_health_body(
+                    ollama="http://qe-ollama:11434", model_loaded=True
+                ),
+            )
+            if request.url.path == "/health"
+            else httpx.Response(500)
+        )
+
+        result = await fine_tuned_serving.status()
+
+        assert result["available"] is True
+        assert [c.url.path for c in calls] == ["/health"]
+
+    @pytest.mark.parametrize(
+        ("loaded", "detail"),
+        [(False, "no longer loaded"), (None, "runtime is not responding")],
+    )
+    async def test_the_shims_model_check_can_say_no(self, shim, loaded, detail):
+        shim(lambda _: httpx.Response(200, json=_health_body(model_loaded=loaded)))
+
+        result = await fine_tuned_serving.status()
+
+        assert result["available"] is False
+        assert detail in str(result["detail"])
+
     async def test_a_shim_naming_no_runtime_is_taken_at_its_word(self, shim):
         """Nothing to cross-check against: a shim on some other backend gives
         the only evidence there is, and disabling a working setup is worse."""

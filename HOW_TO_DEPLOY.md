@@ -92,6 +92,7 @@ bash cfn/bootstrap.sh    # = setup-infra.sh + deploy.sh
 | `cfn/deploy-backend.sh` | After any change in `backend/` |
 | `cfn/deploy-frontend.sh` | After any change in `frontend/` |
 | `cfn/deploy.sh` | Both at once |
+| `cfn/deploy-model.sh` | Shipping a fine-tuned model run to the model server (see *Fine-tuned BDD model*) |
 | `cfn/bootstrap.sh` | First-time deploy (just calls setup-infra + deploy) |
 
 ### `cfn/setup-infra.sh` — what it does (idempotent)
@@ -171,6 +172,98 @@ aws ec2 start-instances --instance-ids "$INSTANCE_ID" --region ap-south-1
 
 ---
 
+## Fine-tuned BDD model (optional model server)
+
+The fine-tuned model runs on its **own CPU instance** (`c7i.2xlarge` by default, running
+Ollama + the BDD shim), not on the backend box. It is off by default; nothing below
+changes the stack until you enable it. It uses the standard On-Demand quota, so no
+quota request is needed.
+
+```
+browser ─► CloudFront (60 s limit) ─► backend EC2 :8000 ─► model EC2 :9000 (private IP)
+                                                            shim ─► Ollama (Docker network only)
+```
+
+**The time limit:** every `/api/*` call goes through CloudFront, whose origin read timeout
+is 60 s. In the cloud the backend timeout is 55 s and the shim's is 50 s (set by the
+scripts, not by `.env`). `deploy-model.sh` ends with a **timing test**: one realistic
+three-AC request, the same payload the app sends. It prints one of:
+
+| Verdict | Meaning | Do |
+|---|---|---|
+| `FITS` | ≤ 40 s | Nothing |
+| `TIGHT` | 41–50 s | Longer tickets will time out: `MODEL_INSTANCE_TYPE=c7i.4xlarge bash cfn/setup-infra.sh`, then re-run `deploy-model.sh` |
+| `TOO SLOW` | > 50 s | Same as above; if `c7i.4xlarge` is also too slow, generation must become async (job + polling) |
+
+**Deploy it:**
+
+```bash
+# 1. Create the model server, model bucket and security group
+ENABLE_MODEL_SERVER=true bash cfn/setup-infra.sh
+
+# 2. Backend image must exist in ECR (the shim runs from it)
+bash cfn/deploy-backend.sh
+
+# 3. Upload the merged GGUF + Modelfile + chat_template.jinja, start Ollama + shim,
+#    and run the timing test (read the BENCH VERDICT line)
+bash cfn/deploy-model.sh training/outputs/run-6
+
+# 4. Point the backend at the model server's private IP
+bash cfn/deploy-backend.sh
+```
+
+**Prepare the run folder first.** Nothing is converted on the server, so the folder you
+pass to `deploy-model.sh` must already contain exactly these three files (see
+`docs/commands.md` §6 for producing the GGUF):
+
+| File | Notes |
+|---|---|
+| `<name>.gguf` | The **merged** model (e.g. `bdd-lora-v2-q8_0.gguf`, ~1.6 GB). Exactly **one** `.gguf` may be in the folder |
+| `Modelfile` | The single line `FROM ./<name>.gguf`, matching the GGUF's file name |
+| `chat_template.jinja` | Comes with the Kaggle run output (`python training/kaggle_run.py --fetch`) |
+
+A conversion run usually leaves a second, small GGUF next to the merged one (e.g.
+`bdd-lora-v2-f16.gguf`, ~35 MB, the LoRA adapter on its own). The script refuses a
+folder with two GGUFs, and the adapter is not a model Ollama can serve, so stage a
+clean folder holding only the three files:
+
+```bash
+SRC=<folder the run was converted in>/training/outputs/run-6
+mkdir -p training/outputs/run-6
+for f in bdd-lora-v2-q8_0.gguf Modelfile chat_template.jinja; do
+  ln "$SRC/$f" training/outputs/run-6/ 2>/dev/null || cp "$SRC/$f" training/outputs/run-6/
+done
+ls training/outputs/run-6    # exactly: one .gguf, Modelfile, chat_template.jinja
+```
+
+`ln` makes a hardlink (no extra disk space) when both folders are on the same drive;
+otherwise it falls back to a copy. `training/outputs/` is git-ignored, so this is never
+committed. The upload uses `aws s3 sync --delete`, so the bucket ends up holding only
+this run.
+
+To ship a new run, stage its folder the same way and repeat steps 3 and 4.
+
+**Stop it between demos.** It is billed per hour while it runs (more than the backend's
+`t3.small`); the backend keeps working without it.
+
+```bash
+MODEL_ID=$(aws cloudformation describe-stacks --stack-name qe-agent --region ap-south-1 \
+  --query "Stacks[0].Outputs[?OutputKey=='ModelServerInstanceId'].OutputValue" --output text)
+aws ec2 stop-instances  --instance-ids "$MODEL_ID" --region ap-south-1
+aws ec2 start-instances --instance-ids "$MODEL_ID" --region ap-south-1   # containers restart on boot
+```
+
+While it is stopped, a session with *Use fine-tuned model* on fails after the 55 s
+timeout (or falls back to the general LLM if `FINE_TUNED_ALLOW_FALLBACK=true`).
+
+**Logs:** `aws ssm start-session --target "$MODEL_ID" --region ap-south-1`, then
+`sudo docker logs -f qe-shim` / `sudo docker logs -f qe-ollama`.
+
+**Remove it:** empty the bucket (`aws s3 rm s3://qe-agent-prod-models-<account-id> --recursive`),
+then `ENABLE_MODEL_SERVER=false bash cfn/setup-infra.sh`.
+
+---
+
 ## Cost-saving strategy
 
 | Mode | Data preserved? |
@@ -179,7 +272,19 @@ aws ec2 start-instances --instance-ids "$INSTANCE_ID" --region ap-south-1
 | **EC2 stopped** (EIP + EBS still allocated) | yes |
 | **`cfn/teardown.sh`** | SSM secrets are wiped, but `.env` still has them — re-run setup-infra.sh restores |
 
-For demos: deploy once with `bootstrap.sh`, stop the instance between sessions, start it before each demo.
+**Pause / resume** with `cfn/power.sh` (stops compute billing; data, IPs and config are kept, containers restart on boot):
+
+```bash
+bash cfn/power.sh status                 # state of backend + model server
+bash cfn/power.sh stop                   # stop both (waits until stopped)
+bash cfn/power.sh start                  # start both (waits until running)
+bash cfn/power.sh stop model             # stop only the model server (the expensive one)
+bash cfn/power.sh start backend          # targets: all (default) | backend | model
+```
+
+While stopped you still pay for EBS (50 GB), the Elastic IP, ECR images and the model bucket — a few dollars a month.
+
+For demos: deploy once with `bootstrap.sh`, `power.sh stop` between sessions, `power.sh start` before each demo.
 
 For long breaks: full teardown is cheapest. Re-running `bootstrap.sh` will pull from your `.env` again.
 
@@ -216,6 +321,11 @@ If AWS-only isn't a hard requirement, Vercel handles Next.js SSR with zero confi
 | `An error occurred (ParameterNotFound)` during run.sh | A required SSM key wasn't synced. Edit `.env`, re-run `bash cfn/setup-infra.sh`, then `bash cfn/deploy-backend.sh` |
 | Image runs but with `exec format error` in the container | Image was built for arm64. `deploy-backend.sh` already passes `--platform linux/amd64` — re-run it from a fresh shell |
 | Browser shows old JS after redeploy | Hard refresh: Ctrl+Shift+R (Amplify caches aggressively) |
+| `deploy-model.sh`: `expected exactly one .gguf in training/outputs/run-6, found 0` | The run folder doesn't exist in this checkout, or holds no GGUF. Stage it — see *Prepare the run folder* under *Fine-tuned BDD model* |
+| `deploy-model.sh`: `... found 2` | The LoRA-only `*-f16.gguf` sits next to the merged one. Keep only the GGUF named in `Modelfile` |
+| `deploy-model.sh`: `Modelfile must be the single line: FROM ./<name>.gguf` | Rewrite `Modelfile` to `FROM ./<exact gguf file name>` |
+| `deploy-model.sh`: `model server ... is 'stopped'` | `aws ec2 start-instances --instance-ids "$MODEL_ID" --region ap-south-1`, wait ~1 min, re-run |
+| Local shim: `[Errno 10048] ... bind on address ('127.0.0.1', 9000)` | An older shim still holds port 9000. In PowerShell: `Get-NetTCPConnection -LocalPort 9000 -State Listen` → `Stop-Process -Id <OwningProcess>` |
 | Mixed-content error in browser console | Amplify is HTTPS, EC2 is HTTP. Fix: put a CloudFront distribution in front of the EC2 (custom: not in this template), or add a custom domain + ACM cert. For demos the browser will warn but allow API calls if both are http (use the http://< amplifyapp.com>... URL — or just the EIP directly) |
 
 ---
@@ -271,7 +381,9 @@ You no longer have an IAM key. Two options:
 | `cfn/deploy-backend.sh` | Build + push backend image to ECR, redeploy via SSM Run Command |
 | `cfn/deploy-frontend.sh` | Build Next.js static export, zip, push to AWS Amplify Hosting |
 | `cfn/deploy.sh` | Wrapper that runs deploy-backend + deploy-frontend |
+| `cfn/deploy-model.sh [run dir]` | Upload a merged GGUF run to the model bucket, (re)start Ollama + shim on the model server, run the timing test (default run dir: `training/outputs/run-6`) |
 | `cfn/bootstrap.sh` | All-in-one wrapper: setup-infra + deploy |
+| `cfn/power.sh {stop\|start\|status} [all\|backend\|model]` | Pause / resume the EC2 instances to save cost |
 | `cfn/teardown.sh` | NUKE — delete everything (requires typing `NUKE`) |
 | `cfn/verify-teardown.sh` | Lists any qe-agent resources still on AWS — exit 0 if clean |
 | `cfn/qe-agent.yaml` | The CloudFormation template (VPC, EC2 + EIP, ECR, IAM) |

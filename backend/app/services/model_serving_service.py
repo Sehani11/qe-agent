@@ -129,6 +129,20 @@ def _convert_python() -> Path:
     return windows if windows.exists() else venv / "bin" / "python"
 
 
+def _venv_has_package(name: str) -> bool:
+    """Whether `name` is installed in convert-venv, without starting it.
+
+    A directory check rather than `python -c "import ..."`: this runs on every
+    load of the Fine tune page, and importing peft pulls in torch (seconds).
+    Covers both layouts — Lib/site-packages (Windows) and
+    lib/python3.X/site-packages (POSIX).
+    """
+    venv = repo_root() / CONVERT_VENV
+    candidates = [venv / "Lib" / "site-packages" / name]
+    candidates += (venv / "lib").glob(f"python3*/site-packages/{name}")
+    return any(path.is_dir() for path in candidates)
+
+
 def toolchain_missing() -> str | None:
     """Return None when the converter is usable here, or what to install.
 
@@ -146,6 +160,15 @@ def toolchain_missing() -> str | None:
             "The converter's Python environment is missing. It is deliberately "
             "separate from the backend's (it pins numpy~=1.26.4) — see "
             "training/serve/README.md for the uv venv command that builds it."
+        )
+    # build_gguf.py merges with peft before converting. Without it the button
+    # would show, run for a minute, and fail with ModuleNotFoundError — which
+    # is what happened on a venv built from the pre-merge install command.
+    if not _venv_has_package("peft"):
+        return (
+            "The converter's Python environment has no peft, which merging the "
+            "adapter needs. Install it there: uv pip install --python "
+            "convert-venv/Scripts/python.exe peft"
         )
     return None
 

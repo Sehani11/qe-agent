@@ -96,104 +96,93 @@ training/outputs/outputs/bdd-lora/
 
 Unsloth's GGUF + `Modelfile` export was the original plan; **unsloth was removed
 mid-story** when it broke on Kaggle ([RUN_LOG.md](../RUN_LOG.md)) and the export
-went with it. Story 6.2 evaluated three replacement paths and **this is the one
-that works** — verified end to end on 2026-08-09.
+went with it. Story 6.2 then served the adapter as a LoRA GGUF layered over a
+pulled base (`FROM qwen2.5:… ` + `ADAPTER ./bdd-lora-f16.gguf`).
 
-### ✅ The working path: convert the adapter to GGUF
+**That path is dead as of Ollama 0.40**, which removed LoRA support outright:
+`ollama create` answers `Error: LoRA adapters are no longer supported`, for both
+a Modelfile `ADAPTER` line and `adapters` on `/api/create`.
 
-```bash
-# 1. Base model in Ollama (4.7 GB). Must be the SAME base the adapter trained on.
-ollama pull qwen2.5:7b-instruct
+### ✅ The working path: merge into the fp16 base, one q8_0 GGUF
 
-# 2. llama.cpp + an ISOLATED venv for the converter.
-#    Its requirements pin numpy~=1.26.4, which conflicts with a modern numpy —
+[`build_gguf.py`](build_gguf.py) merges the adapter into the **fp16** base with
+peft, converts the result with llama.cpp's `convert_hf_to_gguf.py` to q8_0, and
+deletes the ~3 GB intermediate. **Serve this run** in the app runs exactly this
+(`model_serving_service.py`); by hand it is:
+
+```powershell
+# 1. llama.cpp + an ISOLATED venv for the converter (once per machine).
+#    It pins numpy~=1.26.4, which conflicts with a modern numpy —
 #    never install these into backend/.
 git clone --depth 1 https://github.com/ggml-org/llama.cpp
 uv venv convert-venv --python 3.12
-uv pip install --python convert-venv/Scripts/python.exe \
-   --index-strategy unsafe-best-match \
-   --extra-index-url https://download.pytorch.org/whl/cpu \
-   "torch==2.11.0" "transformers==4.57.6" "numpy~=1.26.4" \
-   "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0"
+uv pip install --python convert-venv/Scripts/python.exe `
+   --index-strategy unsafe-best-match `
+   --extra-index-url https://download.pytorch.org/whl/cpu `
+   "torch==2.11.0" "transformers==4.57.6" "numpy~=1.26.4" `
+   "sentencepiece>=0.1.98,<0.3.0" "gguf>=0.1.0" "protobuf>=4.21.0,<5.0.0" `
+   peft accelerate
 
-# 3. Convert the adapter alone — 80.7 MB out, ~30 s, no base weights downloaded.
-#    lora_path is POSITIONAL. --base-model-id fetches config+tokenizer only.
-convert-venv/Scripts/python.exe llama.cpp/convert_lora_to_gguf.py \
-   training/outputs/outputs/bdd-lora \
-   --base-model-id "Qwen/Qwen2.5-7B-Instruct" \
-   --outfile training/outputs/bdd-lora-f16.gguf --outtype f16
+# 2. Merge + convert. ~2 min for a 1.5B on CPU, plus a one-off ~3 GB base
+#    download into the HF cache. --base-model-id is the FP16 repo, not the
+#    bnb-4bit one adapter_config.json names (see the base table below).
+convert-venv/Scripts/python.exe training/serve/build_gguf.py `
+   training/outputs/run-6 --base-model-id Qwen/Qwen2.5-1.5B-Instruct `
+   --outfile training/outputs/run-6/bdd-lora-v2-q8_0.gguf
 
-# 4. Register it. Two lines — see the TEMPLATE note below.
-#    training/outputs/Modelfile:
-#      FROM qwen2.5:7b-instruct
-#      ADAPTER ./bdd-lora-f16.gguf
-ollama create bdd-lora -f training/outputs/Modelfile
+# 3. Register it. The Modelfile is ONE line — no base, no ADAPTER, no TEMPLATE.
+Set-Content -Encoding ascii training/outputs/run-6/Modelfile "FROM ./bdd-lora-v2-q8_0.gguf"
+cd training/outputs/run-6; ollama create bdd-lora-v2 -f Modelfile
 ```
 
-⚠️ **`--index-strategy unsafe-best-match` is required.** Without it uv refuses
-`transformers==4.57.6`, because llama.cpp's requirements list a PyTorch index
-first and uv will not cross indexes by default. The install silently resolves to
-nothing and the converter then fails with `ModuleNotFoundError: transformers`.
+Verified 2026-12-13 on Ollama 0.40.19 with run-6 (1.5B): `/health`
+`chat_template.status = match` (byte for byte), a 2-clause request served in
+~26 s on CPU.
 
-### 🚨 Known exposure: the base is quantized differently than training
-
-**Read this before trusting any quality comparison, including Story 6.3's.**
-
-| | |
+| adapter_config `base_model_name_or_path` | `--base-model-id` |
 |---|---|
-| Trained on | `unsloth/Qwen2.5-7B-Instruct-bnb-4bit` — bitsandbytes **NF4** |
-| Served on | Ollama `qwen2.5:7b-instruct` — **q4_K_M** of the fp16 base |
+| `unsloth/Qwen2.5-1.5B-Instruct-bnb-4bit` | `Qwen/Qwen2.5-1.5B-Instruct` |
+| `unsloth/Qwen2.5-7B-Instruct-bnb-4bit` | `Qwen/Qwen2.5-7B-Instruct` |
 
-Same underlying weights, **different quantization schemes**. Ollama's import
-guide requires the identical base *"otherwise you will get erratic results"*,
-and advises against QLoRA adapters generally — this is one. Path A's failure is
-not the only place that warning applies; **Path B carries the same exposure**,
-and it is not a theoretical one.
+The authoritative copy of this table is `BASE_MODELS` in
+`backend/app/services/model_serving_service.py`; an unknown base is refused there
+rather than guessed, because a wrong base gives bad output, not an error.
 
-**The template check cannot detect this.** `/health`'s `chat_template` compares
-*prompt formats*, not weights. It will report `match` on a model degraded by
-quantization drift, because the prompt format genuinely is correct.
+**Moving to another machine needs no conversion.** The GGUF is the whole model:
+copy `*-q8_0.gguf`, `Modelfile` and `chat_template.jinja` (the shim's
+`FINE_TUNED_ADAPTER_DIR` reads the last one) and run step 3 there.
 
-Observed so far: output is coherent and covers each AC clause — better than the
-in-kernel sample in [RUN_LOG.md](../RUN_LOG.md). That argues the damage is not
-severe. **It is not evidence that there is none**, and one prompt is not a
-quantization study.
+Pitfalls, each one hit while getting here:
 
-**For Story 6.3:** a poor score here has (at least) two candidate causes — the
-fine-tune's own weakness on an off-domain corpus, and quantization drift between
-training and serving. Do not attribute a result to the first without ruling out
-the second. The cheapest control is to run the same holdout prompts against the
-adapter in `transformers` (fp16/NF4, as trained) and compare with the Ollama
-path; a large gap indicts serving, a small one indicts the fine-tune. If a
-result must be defensible, take Path C — merging into fp16 and converting the
-whole model removes the variable entirely, at ~20 GB.
+- ⚠️ **`--index-strategy unsafe-best-match` is required.** Without it uv refuses
+  `transformers==4.57.6`, because llama.cpp's requirements list a PyTorch index
+  first and uv will not cross indexes by default. The install silently resolves
+  to nothing and the converter then fails with `ModuleNotFoundError: transformers`.
+- **Merge into fp16, never into the bnb-4bit base** `adapter_config.json`
+  records. Merging LoRA deltas into already-quantized weights degrades quality
+  silently.
+- **The tokenizer comes from the base, not the adapter dir.** The adapter's
+  `tokenizer_config.json` is written by Kaggle's newer transformers and fails to
+  load on the pinned 4.57.6 (`AttributeError: 'list' object has no attribute
+  'keys'`). The chat template is identical; the shim proves it.
+- **Not `ollama create --quantize`.** In 0.40 it only takes int4/int8/nvfp4/
+  mxfp4/mxfp8, which route to the MLX engine and fail with `unsupported MLX
+  architecture: model "Qwen2ForCausalLM"`. q4_K_M would need a compiled
+  `llama-quantize`; q8_0 is written by the Python converter directly and is
+  near-lossless.
+
+### ✅ The old quantization exposure is gone
+
+Story 6.2's layered path trained on bitsandbytes **NF4** but served on Ollama's
+**q4_K_M** of the fp16 base — same weights, different quantization schemes, a
+drift `/health` cannot detect. Merging into fp16 and serving q8_0 removes most
+of that variable. **Story 6.3's numbers were measured on the old path**; keep
+that in mind before comparing them with a run served this way.
 
 ⚠️ **Do NOT add a `TEMPLATE` line to the Modelfile.** `chat_template.jinja` is
 **Jinja**; Ollama Modelfiles take **Go** templates. Pasting the Jinja in would
-break the prompt format — the exact failure it was meant to prevent. The stock
-`qwen2.5:7b-instruct` already carries the equivalent ChatML template, which the
-shim verifies for you (see below). Inherit it; do not override it.
-
-### ❌ Path A — Ollama's native safetensors `ADAPTER`: does not work
-
-```dockerfile
-FROM qwen2.5:7b-instruct
-ADAPTER /path/to/training/outputs/outputs/bdd-lora    # -> Error
-```
-
-`Error: no Modelfile or safetensors files found` — reproduced four ways
-(absolute path, relative `.`, Windows backslashes, and `ollama create` run from
-the weights directory). Ollama's import guide lists supported adapter
-architectures as **Llama, Mistral and Gemma**; Qwen2 is not among them, and it
-warns against QLoRA adapters, which this is. It is a 2-minute thing to try and
-worth trying first — but expect it to fail for Qwen.
-
-### ❌ Path C — merge into fp16 and convert the whole model: not needed
-
-~15 GB base download plus a ~5 GB output. Path B makes it unnecessary. If you
-ever do need it, override the base — `adapter_config.json` records the
-**bnb-4bit** repo, and merging LoRA weights into already-quantized weights
-degrades quality silently. Merge into fp16 `Qwen/Qwen2.5-7B-Instruct`.
+break the prompt format — the exact failure it was meant to prevent. The GGUF
+carries the base's ChatML template, which the shim verifies for you (see below).
 
 ## Running it
 

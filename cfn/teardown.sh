@@ -33,7 +33,7 @@ echo "  This will permanently delete:"
 echo "    - ECR repos: qe-agent/backend + qe-agent/frontend"
 echo "    - SSM parameters under /qe-agent/"
 echo "    - CloudFormation stack: $STACK_NAME"
-echo "      (EC2, EIP, VPC, ECR repos, IAM role)"
+echo "      (EC2, EIP, VPC, ECR repos, IAM role, model server + model bucket)"
 echo "    - IAM user: $IAM_USER (incl. all access keys)"
 echo "    - Local file: aws-credentials.txt"
 echo ""
@@ -58,6 +58,17 @@ for REPO in qe-agent/backend qe-agent/frontend; do
   else
     echo "  $REPO not found — skipping."
   fi
+done
+
+# ── 2. Empty the model bucket ────────────────────────────────────────────────
+# CloudFormation cannot delete a non-empty S3 bucket. Only exists when the
+# stack was deployed with EnableModelServer=true.
+echo ""
+echo "=== Step 2: Model bucket ==="
+for B in $(aws s3api list-buckets --query "Buckets[?starts_with(Name, 'qe-agent-')].Name" \
+             --output text 2>/dev/null | tr '\t' '\n' | grep -- "-models-$ACCOUNT\$" || true); do
+  aws s3 rm "s3://$B" --recursive --region "$REGION" >/dev/null 2>&1 || true
+  echo "  Emptied $B (the stack delete removes the bucket)."
 done
 
 # ── 3. Delete SSM parameters ─────────────────────────────────────────────────
